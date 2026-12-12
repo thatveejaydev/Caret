@@ -2,7 +2,7 @@
 //! with per-pixel alpha. Runs on the main thread inside Tauri's own message loop, like the panel.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::sync::OnceLock;
 use tauri::{AppHandle, Manager};
 use windows::core::{w, PCWSTR};
@@ -16,6 +16,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 static HWND_BUBBLE: AtomicIsize = AtomicIsize::new(0);
 static APP: OnceLock<AppHandle> = OnceLock::new();
 static BADGE: AtomicBool = AtomicBool::new(false);
+/// Terminal activity while the panel is hidden: 0 none, 1 output, 2 bell.
+static ATTENTION: AtomicU8 = AtomicU8::new(0);
 
 const WM_APP_ACTIVE: u32 = WM_APP + 1;
 const WM_APP_VISIBLE: u32 = WM_APP + 2;
@@ -123,6 +125,21 @@ pub fn set_badge(on: bool) {
     }
 }
 
+/// Thread-safe: show an activity dot (1 = output, 2 = bell, 0 = clear). Never downgrades
+/// a bell to plain output.
+pub fn set_attention(level: u8) {
+    let cur = ATTENTION.load(Ordering::SeqCst);
+    let next = if level == 0 { 0 } else { level.max(cur) };
+    if cur != next {
+        ATTENTION.store(next, Ordering::SeqCst);
+        if let Some(h) = hwnd() {
+            unsafe {
+                let _ = PostMessageW(Some(h), WM_APP_REDRAW, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
 pub fn set_visible(visible: bool) {
     if let Some(h) = hwnd() {
         unsafe {
@@ -205,6 +222,7 @@ fn paint(px: i32, hover: bool, active: bool) -> Vec<u8> {
     let fg = (0.90, 0.93, 0.95);
     let accent = (0.97, 0.51, 0.40);
     let badge = BADGE.load(Ordering::SeqCst);
+    let attention = ATTENTION.load(Ordering::SeqCst);
 
     for y in 0..px {
         for x in 0..px {
@@ -239,6 +257,14 @@ fn paint(px: i32, hover: bool, active: bool) -> Vec<u8> {
                 let db = ((fx - bx).powi(2) + (fy - by).powi(2)).sqrt();
                 over(&mut p, (0.05, 0.07, 0.09), cov(db - br - 1.5));
                 over(&mut p, (0.25, 0.73, 0.31), cov(db - br));
+            }
+            // terminal activity dot (top-left): blue = output, amber = bell
+            if attention > 0 {
+                let (bx, by, br) = (c - r * 0.66, c - r * 0.66, (s * 0.10).max(3.0));
+                let db = ((fx - bx).powi(2) + (fy - by).powi(2)).sqrt();
+                let col = if attention >= 2 { (0.89, 0.70, 0.25) } else { (0.35, 0.65, 1.0) };
+                over(&mut p, (0.05, 0.07, 0.09), cov(db - br - 1.5));
+                over(&mut p, col, cov(db - br));
             }
 
             let i = ((y * px + x) * 4) as usize;

@@ -44,6 +44,26 @@ pub struct Settings {
     /// Extra MSYS2 install roots to probe (e.g. "D:\\tools\\msys64").
     pub msys2_roots: Vec<String>,
     pub custom_profiles: Vec<CustomProfile>,
+    /// Copy terminal text to the clipboard as soon as it is selected.
+    pub copy_on_select: bool,
+    /// Ask before pasting text that contains line breaks.
+    pub warn_multiline_paste: bool,
+    /// Reopen the previous session's tabs when Caret starts.
+    pub restore_tabs: bool,
+    /// New tabs start in the active tab's folder (when its shell reports one).
+    pub new_tab_inherit_cwd: bool,
+    /// Ask before closing a tab whose shell is still running a program.
+    pub confirm_close_busy: bool,
+    /// Add a prompt hook to PowerShell, cmd and bash so Caret knows their current folder.
+    pub shell_integration: bool,
+    /// Colour theme: dark | light | midnight | warm.
+    pub theme: String,
+    /// Panel opacity in percent (30-100).
+    pub opacity: u8,
+    /// Snap the panel to screen edges while it is dragged.
+    pub snap_edges: bool,
+    /// Panel size per monitor (logical pixels), keyed by monitor device name.
+    pub panel_sizes: std::collections::BTreeMap<String, (u32, u32)>,
 }
 
 impl Default for Settings {
@@ -63,6 +83,16 @@ impl Default for Settings {
             auto_check_updates: true,
             msys2_roots: vec![],
             custom_profiles: vec![],
+            copy_on_select: false,
+            warn_multiline_paste: true,
+            restore_tabs: true,
+            new_tab_inherit_cwd: true,
+            confirm_close_busy: true,
+            shell_integration: true,
+            theme: "dark".into(),
+            opacity: 100,
+            snap_edges: true,
+            panel_sizes: Default::default(),
         }
     }
 }

@@ -18,6 +18,7 @@ use tauri::{AppHandle, Manager, RunEvent};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 pub fn quit(app: &AppHandle) {
+    panel::post(Cmd::SaveTabs);
     app.state::<Sessions>().close_all();
     let app = app.clone();
     std::thread::spawn(move || {
@@ -118,7 +119,7 @@ fn selftest(app: AppHandle, cycles: u32) {
             };
             let sessions = app.state::<Sessions>();
             let t0 = Instant::now();
-            let result = match sessions.create(p, 24, 100, 1000) {
+            let result = match sessions.create(p, 24, 100, 1000, None, false) {
                 Err(e) => format!("FAIL ({e})"),
                 Ok(s) => {
                     while s.screen_text().trim().is_empty() && t0.elapsed() < Duration::from_secs(8) {
