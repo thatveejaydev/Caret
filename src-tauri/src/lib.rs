@@ -5,10 +5,12 @@ mod keys;
 mod panel;
 mod profiles;
 mod pty;
+mod updater;
 
 use config::Store;
 use panel::Cmd;
 use pty::Sessions;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -35,23 +37,42 @@ pub fn register_hotkey(app: &AppHandle, old: &str, new: &str) -> Result<(), Stri
     Ok(())
 }
 
+static UPDATE_ITEM: OnceLock<MenuItem<tauri::Wry>> = OnceLock::new();
+
+/// Reflect update availability in the tray (menu text + tooltip).
+pub fn set_update_available(app: &AppHandle, version: Option<&str>) {
+    let (text, tip) = match version {
+        Some(v) => (format!("Update to v{v}…"), format!("Caret: update v{v} available")),
+        None => ("Check for updates…".to_string(), "Caret".to_string()),
+    };
+    if let Some(item) = UPDATE_ITEM.get() {
+        let _ = item.set_text(text);
+    }
+    if let Some(tray) = app.tray_by_id("main") {
+        let _ = tray.set_tooltip(Some(tip));
+    }
+}
+
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let toggle = MenuItem::with_id(app, "toggle", "Open / hide panel", true, None::<&str>)?;
     let new_term = MenuItem::with_id(app, "new", "New terminal", true, None::<&str>)?;
     let bubble = MenuItem::with_id(app, "bubble", "Show / hide bubble", true, None::<&str>)?;
     let settings = MenuItem::with_id(app, "settings", "Settings", true, None::<&str>)?;
-    let quit_i = MenuItem::with_id(app, "quit", "Quit Perch", true, None::<&str>)?;
+    let update = MenuItem::with_id(app, "update", "Check for updates…", true, None::<&str>)?;
+    let quit_i = MenuItem::with_id(app, "quit", "Quit Caret", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(app, &[&toggle, &new_term, &bubble, &settings, &sep, &quit_i])?;
+    let menu = Menu::with_items(app, &[&toggle, &new_term, &bubble, &settings, &update, &sep, &quit_i])?;
+    let _ = UPDATE_ITEM.set(update.clone());
     TrayIconBuilder::with_id("main")
         .icon(app.default_window_icon().cloned().expect("app icon"))
-        .tooltip("Perch")
+        .tooltip("Caret")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, e| match e.id.as_ref() {
             "toggle" => panel::post(Cmd::Toggle),
             "new" => panel::post(Cmd::NewTerminal),
             "settings" => panel::post(Cmd::Settings),
+            "update" => panel::post(Cmd::Updates),
             "bubble" => {
                 let vis = !bubble::is_visible();
                 bubble::set_visible(vis);
@@ -69,7 +90,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-/// PERCH_SELFTEST=N: verify a shell session round-trips through the PTY and the vt100
+/// CARET_SELFTEST=N: verify a shell session round-trips through the PTY and the vt100
 /// model for every detected profile, then open/destroy the panel N times.
 /// Output: selftest.log in the config directory.
 fn selftest(app: AppHandle, cycles: u32) {
@@ -90,10 +111,10 @@ fn selftest(app: AppHandle, cycles: u32) {
         line(format!("profiles: {}", profs.iter().map(|p| p.id.as_str()).collect::<Vec<_>>().join(", ")));
         for p in profs.iter().filter(|p| p.kind != "custom") {
             let (cmd, expect): (&[u8], &str) = match p.kind.as_str() {
-                "cmd" => (b"echo PERCH_%OS%_OK\r", "PERCH_Windows_NT_OK"),
-                "powershell" | "pwsh" => (b"echo ('PERCH_' + 'PS_OK')\r", "PERCH_PS_OK"),
-                "wsl" => (b"echo PERCH_$((40+2))_OK\r", "PERCH_42_OK"),
-                _ => (b"echo PERCH_${MSYSTEM}_OK\r", "_OK"),
+                "cmd" => (b"echo CARET_%OS%_OK\r", "CARET_Windows_NT_OK"),
+                "powershell" | "pwsh" => (b"echo ('CARET_' + 'PS_OK')\r", "CARET_PS_OK"),
+                "wsl" => (b"echo CARET_$((40+2))_OK\r", "CARET_42_OK"),
+                _ => (b"echo CARET_${MSYSTEM}_OK\r", "_OK"),
             };
             let sessions = app.state::<Sessions>();
             let t0 = Instant::now();
@@ -108,7 +129,7 @@ fn selftest(app: AppHandle, cycles: u32) {
                     let mut found = None;
                     while t0.elapsed() < Duration::from_secs(12) {
                         let text = s.screen_text();
-                        if let Some(l) = text.lines().find(|l| l.trim_start().starts_with("PERCH_") && l.contains(expect)) {
+                        if let Some(l) = text.lines().find(|l| l.trim_start().starts_with("CARET_") && l.contains(expect)) {
                             found = Some(l.trim().to_string());
                             break;
                         }
@@ -124,7 +145,7 @@ fn selftest(app: AppHandle, cycles: u32) {
             line(format!("pty {}: {result}", p.id));
         }
 
-        let hold = std::env::var("PERCH_SELFTEST_HOLD").ok().and_then(|v| v.parse().ok()).unwrap_or(700);
+        let hold = std::env::var("CARET_SELFTEST_HOLD").ok().and_then(|v| v.parse().ok()).unwrap_or(700);
         for i in 1..=cycles {
             let t0 = Instant::now();
             let (tx, rx) = std::sync::mpsc::channel();
@@ -146,12 +167,13 @@ fn selftest(app: AppHandle, cycles: u32) {
 pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|_app, args, _cwd| {
-            // Second launch: `perch.exe [--toggle|--hide|--new|--settings]` controls the running instance.
+            // Second launch: `caret.exe [--toggle|--hide|--new|--settings]` controls the running instance.
             panel::post(match args.get(1).map(String::as_str) {
                 Some("--toggle") => Cmd::Toggle,
                 Some("--hide") => Cmd::Hide,
                 Some("--new") => Cmd::NewTerminal,
                 Some("--settings") => Cmd::Settings,
+                Some("--updates") => Cmd::Updates,
                 _ => Cmd::Show,
             })
         }))
@@ -164,6 +186,7 @@ pub fn run() {
                 })
                 .build(),
         )
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
         .manage(Sessions::default())
         .setup(|app| {
@@ -186,13 +209,14 @@ pub fn run() {
             if let Err(e) = register_hotkey(&handle, "", &s.hotkey) {
                 eprintln!("{e}");
             }
-            if let Some(n) = std::env::var("PERCH_SELFTEST").ok().and_then(|v| v.parse().ok()) {
+            updater::start_auto(&handle);
+            if let Some(n) = std::env::var("CARET_SELFTEST").ok().and_then(|v| v.parse().ok()) {
                 selftest(handle.clone(), n);
             }
             Ok(())
         });
 
-    let app = builder.build(tauri::generate_context!()).expect("error while building Perch");
+    let app = builder.build(tauri::generate_context!()).expect("error while building Caret");
     app.run(|app, event| match event {
         // The app lives in the tray: it has no Tauri windows at all.
         RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),

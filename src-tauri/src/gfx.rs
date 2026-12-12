@@ -303,8 +303,8 @@ pub struct Canvas {
 
 impl Canvas {
     pub fn new(hwnd: HWND, width: u32, height: u32, dpi: u32) -> Option<Canvas> {
-        // PERCH_D2D_HW=1 uses the GPU (faster, but loads the graphics driver: more memory).
-        let hw = std::env::var("PERCH_D2D_HW").map(|v| v == "1").unwrap_or(false);
+        // CARET_D2D_HW=1 uses the GPU (faster, but loads the graphics driver: more memory).
+        let hw = std::env::var("CARET_D2D_HW").map(|v| v == "1").unwrap_or(false);
         F.with(|f| unsafe {
             let props = D2D1_RENDER_TARGET_PROPERTIES {
                 r#type: if hw { D2D1_RENDER_TARGET_TYPE_DEFAULT } else { D2D1_RENDER_TARGET_TYPE_SOFTWARE },

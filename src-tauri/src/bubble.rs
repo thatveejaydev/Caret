@@ -2,7 +2,7 @@
 //! with per-pixel alpha. Runs on the main thread inside Tauri's own message loop, like the panel.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::OnceLock;
 use tauri::{AppHandle, Manager};
 use windows::core::{w, PCWSTR};
@@ -15,9 +15,11 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 static HWND_BUBBLE: AtomicIsize = AtomicIsize::new(0);
 static APP: OnceLock<AppHandle> = OnceLock::new();
+static BADGE: AtomicBool = AtomicBool::new(false);
 
 const WM_APP_ACTIVE: u32 = WM_APP + 1;
 const WM_APP_VISIBLE: u32 = WM_APP + 2;
+const WM_APP_REDRAW: u32 = WM_APP + 3;
 const DRAG_THRESHOLD: i32 = 4;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
@@ -25,6 +27,7 @@ const MENU_NEW: usize = 1;
 const MENU_SETTINGS: usize = 2;
 const MENU_HIDE: usize = 3;
 const MENU_QUIT: usize = 4;
+const MENU_UPDATES: usize = 5;
 
 #[derive(Default)]
 struct BubbleState {
@@ -52,7 +55,7 @@ pub fn create(app: &AppHandle, logical_size: u32, pos: Option<(i32, i32)>, visib
     let _ = APP.set(app.clone());
     unsafe {
         let hinstance: HINSTANCE = GetModuleHandleW(None)?.into();
-        let class = w!("PerchBubble");
+        let class = w!("CaretBubble");
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(wndproc),
@@ -65,7 +68,7 @@ pub fn create(app: &AppHandle, logical_size: u32, pos: Option<(i32, i32)>, visib
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             class,
-            w!("Perch"),
+            w!("Caret"),
             WS_POPUP,
             0,
             0,
@@ -109,6 +112,17 @@ pub fn set_active(active: bool) {
 }
 
 /// Thread-safe: show or hide the bubble.
+/// Show a small dot on the bubble (an update is available).
+pub fn set_badge(on: bool) {
+    if BADGE.swap(on, Ordering::SeqCst) != on {
+        if let Some(h) = hwnd() {
+            unsafe {
+                let _ = PostMessageW(Some(h), WM_APP_REDRAW, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
 pub fn set_visible(visible: bool) {
     if let Some(h) = hwnd() {
         unsafe {
@@ -190,6 +204,7 @@ fn paint(px: i32, hover: bool, active: bool) -> Vec<u8> {
     let stroke = (s * 0.065).max(1.6);
     let fg = (0.90, 0.93, 0.95);
     let accent = (0.97, 0.51, 0.40);
+    let badge = BADGE.load(Ordering::SeqCst);
 
     for y in 0..px {
         for x in 0..px {
@@ -218,6 +233,13 @@ fn paint(px: i32, hover: bool, active: bool) -> Vec<u8> {
             // "_" cursor
             let du = seg_dist(u, v, 0.54, 0.635, 0.67, 0.635) * s;
             over(&mut p, accent, cov(du - stroke / 2.0));
+            // update badge (top-right)
+            if badge {
+                let (bx, by, br) = (c + r * 0.66, c - r * 0.66, (s * 0.11).max(3.5));
+                let db = ((fx - bx).powi(2) + (fy - by).powi(2)).sqrt();
+                over(&mut p, (0.05, 0.07, 0.09), cov(db - br - 1.5));
+                over(&mut p, (0.25, 0.73, 0.31), cov(db - br));
+            }
 
             let i = ((y * px + x) * 4) as usize;
             let a = p.3;
@@ -280,9 +302,11 @@ fn show_menu(hwnd: HWND) {
         let Ok(menu) = CreatePopupMenu() else { return };
         let _ = AppendMenuW(menu, MF_STRING, MENU_NEW, w!("New terminal"));
         let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("Settings"));
+        let label = if BADGE.load(Ordering::SeqCst) { w!("Update available…") } else { w!("Check for updates…") };
+        let _ = AppendMenuW(menu, MF_STRING, MENU_UPDATES, label);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, MENU_HIDE, w!("Hide bubble (use tray to show)"));
-        let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit Perch"));
+        let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit Caret"));
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let _ = SetForegroundWindow(hwnd);
@@ -292,6 +316,7 @@ fn show_menu(hwnd: HWND) {
         match cmd.0 as usize {
             MENU_NEW => crate::panel::run_cmd(crate::panel::Cmd::NewTerminal),
             MENU_SETTINGS => crate::panel::run_cmd(crate::panel::Cmd::Settings),
+            MENU_UPDATES => crate::panel::run_cmd(crate::panel::Cmd::Updates),
             MENU_HIDE => {
                 set_visible(false);
                 app.state::<crate::config::Store>().update(|s| s.bubble_visible = false);
@@ -398,6 +423,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_RBUTTONUP => {
             show_menu(hwnd);
+            LRESULT(0)
+        }
+        WM_APP_REDRAW => {
+            render(hwnd);
             LRESULT(0)
         }
         WM_APP_ACTIVE => {

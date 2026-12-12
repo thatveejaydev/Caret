@@ -39,6 +39,8 @@ pub struct Settings {
     /// Bubble position in physical screen pixels (top-left). None = bottom-right.
     pub bubble_pos: Option<(i32, i32)>,
     pub bubble_visible: bool,
+    /// Check GitHub Releases for a new version at startup and daily.
+    pub auto_check_updates: bool,
     /// Extra MSYS2 install roots to probe (e.g. "D:\\tools\\msys64").
     pub msys2_roots: Vec<String>,
     pub custom_profiles: Vec<CustomProfile>,
@@ -58,6 +60,7 @@ impl Default for Settings {
             panel_height: 480,
             bubble_pos: None,
             bubble_visible: true,
+            auto_check_updates: true,
             msys2_roots: vec![],
             custom_profiles: vec![],
         }
@@ -74,7 +77,7 @@ impl Store {
         let dir = app
             .path()
             .app_config_dir()
-            .unwrap_or_else(|_| std::env::temp_dir().join("perch"));
+            .unwrap_or_else(|_| std::env::temp_dir().join("caret"));
         let _ = std::fs::create_dir_all(&dir);
         let settings_path = dir.join("settings.json");
         let settings = match std::fs::read_to_string(&settings_path) {

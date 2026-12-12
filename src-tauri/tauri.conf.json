@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Perch",
-  "version": "0.2.0",
-  "identifier": "dev.perch.terminal",
+  "productName": "Caret",
+  "version": "0.0.1",
+  "identifier": "dev.caret.terminal",
   "build": {
     "frontendDist": "stub"
   },
@@ -12,11 +12,34 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis"],
-    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.ico"],
+    "targets": [
+      "nsis"
+    ],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ],
     "windows": {
-      "webviewInstallMode": { "type": "skip" },
-      "nsis": { "installMode": "currentUser" }
+      "webviewInstallMode": {
+        "type": "skip"
+      },
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    },
+    "createUpdaterArtifacts": true
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEU1OTdGN0NCOENBRDFCNjcKUldSbkc2Mk15L2VYNVUyMXpRSExYVjcvSkp2Z25veFdSeDEwaXYvenY4WG1KcHlJaUxmZzlYdE4K",
+      "endpoints": [
+        "https://github.com/thatveejaydev/caret/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
     }
   }
 }

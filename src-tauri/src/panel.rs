@@ -43,7 +43,7 @@ const ANSI: [u32; 16] = [
 
 const BAR_H: f32 = 38.0;
 const SCROLLBAR_W: f32 = 10.0;
-const CLASS: PCWSTR = w!("PerchPanel");
+const CLASS: PCWSTR = w!("CaretPanel");
 const WM_APP_DIRTY: u32 = WM_APP + 10;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_BLINK: usize = 1;
@@ -102,6 +102,8 @@ pub enum Cmd {
     Settings,
     Reposition,
     Destroy,
+    /// Open Settings at the Updates section and check (unless an update is already known).
+    Updates,
 }
 
 pub fn run_cmd(cmd: Cmd) {
@@ -125,6 +127,19 @@ pub fn run_cmd(cmd: Cmd) {
             }
         }
         Cmd::Destroy => destroy(),
+        Cmd::Updates => {
+            show();
+            run_ui(|u| {
+                u.open_settings();
+                if let Some(Tab::Settings(f)) = u.tabs.get_mut(u.active) {
+                    f.jump_updates = true;
+                }
+            });
+            use crate::updater::Status;
+            if !matches!(crate::updater::snapshot().0, Status::Available | Status::Downloading(..) | Status::Installing) {
+                crate::updater::check(app(), true);
+            }
+        }
     }
     invalidate();
 }
@@ -149,6 +164,9 @@ enum Hit {
     Check(usize),
     Save,
     OpenJson,
+    UpdCheck,
+    UpdInstall,
+    UpdPage,
 }
 
 #[derive(Clone, Copy, PartialEq, PartialOrd, Debug)]
@@ -248,6 +266,8 @@ struct Form {
     profile: Option<String>,
     bubble: bool,
     autostart: bool,
+    auto_update: bool,
+    jump_updates: bool,
     focus: Option<usize>,
     scroll: f32,
     content_h: f32,
@@ -268,6 +288,8 @@ impl Form {
             profile: s.default_profile.clone(),
             bubble: s.bubble_visible,
             autostart: app().autolaunch().is_enabled().unwrap_or(false),
+            auto_update: s.auto_check_updates,
+            jump_updates: false,
             focus: None,
             scroll: 0.0,
             content_h: 0.0,
@@ -297,6 +319,7 @@ enum Act {
     Capture(bool),
     Destroy,
     SetPos(i32, i32, i32, i32),
+    Redraw,
 }
 
 struct Ui {
@@ -412,6 +435,7 @@ fn exec(a: Act) {
             }
         }
         Act::Destroy => destroy(),
+        Act::Redraw => {}
         Act::SetPos(x, y, w, ht) => {
             if let Some(h) = h {
                 unsafe {
@@ -478,6 +502,9 @@ pub fn show() {
     run_ui(|u| {
         if u.tabs.is_empty() {
             u.new_terminal(None);
+        }
+        if let Some(v) = crate::updater::take_announce() {
+            u.toast(format!("Caret {v} is available. Right-click the bubble or open Settings to update."));
         }
     });
     invalidate();
@@ -546,7 +573,7 @@ fn create_window() -> Option<HWND> {
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             CLASS,
-            w!("Perch"),
+            w!("Caret"),
             WS_POPUP | WS_THICKFRAME | WS_CLIPCHILDREN,
             x,
             y,
@@ -676,6 +703,39 @@ fn save_settings(next: Settings, autostart: bool) {
         }
         u.acts.push(Act::Timer(TIMER_STATUS, 2500));
     });
+}
+
+// ---- form widgets -------------------------------------------------------------------
+
+fn checkbox(cv: &Canvas, x: f32, y: f32, label: &str, on: bool) -> R {
+    let ui13 = gfx::ui(13.0);
+    let b = R::new(x, y + 3.5, 13.0, 13.0);
+    if on {
+        cv.round(b, 3.0, C::rgb(ACCENT));
+        cv.line(b.x + 3.0, b.y + 6.5, b.x + 5.5, b.y + 9.0, C::rgb(BG), 1.6, true);
+        cv.line(b.x + 5.5, b.y + 9.0, b.x + 10.0, b.y + 4.0, C::rgb(BG), 1.6, true);
+    } else {
+        cv.round(b, 3.0, C::rgb(BAR));
+        cv.stroke_round(b, 3.0, C::rgb(MUTED), 1.0);
+    }
+    let tw = gfx::measure(label, &ui13);
+    cv.text(label, &ui13, R::new(x + 21.0, y, tw + 4.0, 20.0), C::rgb(TEXT));
+    R::new(x, y, 21.0 + tw, 20.0)
+}
+
+/// kind: 0 primary (green), 1 secondary, 2 disabled.
+fn button(cv: &Canvas, x: f32, y: f32, label: &str, kind: u8, hover: bool) -> R {
+    let w = gfx::measure(label, &gfx::ui(13.0)).ceil() + 28.0;
+    let r = R::new(x, y, w, 30.0);
+    let (fill, border, text) = match kind {
+        0 => (if hover { 0x2ea043 } else { 0x238636 }, 0x2ea043, 0xffffff),
+        1 => (if hover { BORDER } else { SURFACE2 }, BORDER, TEXT),
+        _ => (SURFACE, BORDER, MUTED),
+    };
+    cv.round(r, 6.0, C::rgb(fill));
+    cv.stroke_round(r, 6.0, C::rgb(border), 1.0);
+    cv.text(label, &gfx::format("Segoe UI", 13.0, false, Align::Center), r, C::rgb(text));
+    r
 }
 
 // ---- clipboard ----------------------------------------------------------------------
@@ -1034,6 +1094,7 @@ impl Ui {
         s.grace_seconds = num(3).unwrap_or(s.grace_seconds).min(86400);
         s.scrollback = num(4).unwrap_or(s.scrollback as u64).min(100_000) as usize;
         s.bubble_visible = f.bubble;
+        s.auto_check_updates = f.auto_update;
         let autostart = f.autostart;
         self.acts.push(Act::Save(s, autostart));
     }
@@ -1397,20 +1458,9 @@ impl Ui {
             y += 52.0 + 12.0;
         }
 
-        let checks = [("Show the floating bubble", f.bubble), ("Launch Perch when Windows starts", f.autostart)];
+        let checks = [("Show the floating bubble", f.bubble), ("Launch Caret when Windows starts", f.autostart)];
         for (i, (label, on)) in checks.iter().enumerate() {
-            let b = R::new(x, y + 3.5, 13.0, 13.0);
-            if *on {
-                cv.round(b, 3.0, C::rgb(ACCENT));
-                cv.line(b.x + 3.0, b.y + 6.5, b.x + 5.5, b.y + 9.0, C::rgb(BG), 1.6, true);
-                cv.line(b.x + 5.5, b.y + 9.0, b.x + 10.0, b.y + 4.0, C::rgb(BG), 1.6, true);
-            } else {
-                cv.round(b, 3.0, C::rgb(BAR));
-                cv.stroke_round(b, 3.0, C::rgb(MUTED), 1.0);
-            }
-            let tw = gfx::measure(label, &ui13);
-            cv.text(label, &ui13, R::new(x + 21.0, y, tw + 4.0, 20.0), C::rgb(TEXT));
-            hits.push((Hit::Check(i), R::new(x, y, 21.0 + tw, 20.0)));
+            hits.push((Hit::Check(i), checkbox(cv, x, y, label, *on)));
             y += 20.0 + 12.0;
         }
 
@@ -1431,7 +1481,84 @@ impl Ui {
         hits.push((Hit::OpenJson, open));
         y += 30.0 + 12.0;
 
-        let hint = "Custom shells (customProfiles) and extra MSYS2 locations (msys2Roots) are edited in settings.json and picked up after restarting Perch.";
+        // ---- updates
+        y += 8.0;
+        cv.fill(R::new(x, y, cw, 1.0), C::rgb(BORDER));
+        y += 1.0 + 16.0;
+        let mut redraw = false;
+        if f.jump_updates {
+            f.jump_updates = false;
+            f.scroll = (y - top - 8.0).max(0.0);
+            redraw = true;
+        }
+        cv.text("Updates", &gfx::format("Segoe UI", 14.0, true, Align::Left), R::new(x, y, cw, 20.0), C::rgb(TEXT));
+        y += 20.0 + 6.0;
+        use crate::updater::Status;
+        let (status, info) = crate::updater::snapshot();
+        let new_ver = info.as_ref().map(|i| i.version.clone()).unwrap_or_default();
+        let state = match &status {
+            Status::Idle => String::new(),
+            Status::Checking => "Checking for updates…".into(),
+            Status::UpToDate => "You're on the latest version.".into(),
+            Status::Available => format!("Version {new_ver} is available."),
+            Status::Downloading(got, Some(total)) if *total > 0 => format!("Downloading v{new_ver}… {}%", got * 100 / total),
+            Status::Downloading(got, _) => format!("Downloading v{new_ver}… {} KB", got / 1024),
+            Status::Installing => "Starting the installer…".into(),
+            Status::Error(e) => format!("Update failed: {e}"),
+        };
+        let line = format!("Caret v{}{}{}", crate::updater::current_version(app()), if state.is_empty() { "" } else { "  ·  " }, state);
+        if let Some((l, hh)) = gfx::wrapped_layout(&line, 13.0, cw) {
+            cv.text_layout(&l, x, y, C::rgb(if matches!(status, Status::Error(_)) { 0xf85149 } else { MUTED }));
+            y += hh.max(18.0);
+        }
+        y += 10.0;
+        match &status {
+            Status::Downloading(..) | Status::Installing => {
+                let frac = match &status {
+                    Status::Downloading(got, Some(t)) if *t > 0 => (*got as f32 / *t as f32).min(1.0),
+                    Status::Downloading(..) => 0.1,
+                    _ => 1.0,
+                };
+                let bar = R::new(x, y + 2.0, cw, 6.0);
+                cv.round(bar, 3.0, C::rgb(SURFACE2));
+                cv.round(R::new(bar.x, bar.y, (bar.w * frac).max(6.0), bar.h), 3.0, C::rgb(ACCENT));
+                y += 10.0 + 12.0;
+            }
+            _ => {
+                let (label, hit, kind) = match &status {
+                    Status::Available => ("Update && restart", Hit::UpdInstall, 0),
+                    Status::Checking => ("Check for updates", Hit::None, 2),
+                    _ => ("Check for updates", Hit::UpdCheck, 1),
+                };
+                let b1 = button(cv, x, y, &label.replace("&&", "&"), kind, hover == hit && hit != Hit::None);
+                if hit != Hit::None {
+                    hits.push((hit, b1));
+                }
+                let b2 = button(cv, b1.right() + 8.0, y, "Release notes", 1, hover == Hit::UpdPage);
+                hits.push((Hit::UpdPage, b2));
+                y += 30.0 + 12.0;
+            }
+        }
+        hits.push((Hit::Check(2), checkbox(cv, x, y, "Check for updates automatically", f.auto_update)));
+        y += 20.0 + 12.0;
+        if let (Status::Available | Status::Downloading(..) | Status::Installing, Some(i)) = (&status, &info) {
+            let head = match &i.date {
+                Some(d) => format!("What's new in v{}  ·  {d}", i.version),
+                None => format!("What's new in v{}", i.version),
+            };
+            cv.text(&head, &gfx::format("Segoe UI", 13.0, true, Align::Left), R::new(x, y, cw, 20.0), C::rgb(TEXT));
+            y += 20.0 + 8.0;
+            if let Some((l, hh)) = gfx::wrapped_layout(&i.notes, 12.5, cw - 24.0) {
+                let bx = R::new(x, y, cw, hh + 20.0);
+                cv.round(bx, 6.0, C::rgb(SURFACE));
+                cv.stroke_round(bx, 6.0, C::rgb(BORDER), 1.0);
+                cv.text_layout(&l, x + 12.0, y + 10.0, C::rgb(TEXT));
+                y += bx.h + 12.0;
+            }
+        }
+        y += 8.0;
+
+        let hint = "Custom shells (customProfiles) and extra MSYS2 locations (msys2Roots) are edited in settings.json and picked up after restarting Caret.";
         if let Some((l, hh)) = gfx::wrapped_layout(hint, 12.0, cw) {
             cv.text_layout(&l, x, y, C::rgb(MUTED));
             y += hh;
@@ -1440,6 +1567,9 @@ impl Ui {
         f.content_h = y - top + 16.0;
         cv.unclip();
         self.hits.extend(hits);
+        if redraw {
+            self.acts.push(Act::Redraw);
+        }
     }
 
     fn paint_menu(&mut self, cv: &Canvas) {
@@ -1724,15 +1854,24 @@ impl Ui {
             }
             (0, Hit::Check(i)) => {
                 if let Some(Tab::Settings(f)) = self.tabs.get_mut(self.active) {
-                    if i == 0 {
-                        f.bubble = !f.bubble;
-                    } else {
-                        f.autostart = !f.autostart;
+                    match i {
+                        0 => f.bubble = !f.bubble,
+                        1 => f.autostart = !f.autostart,
+                        _ => f.auto_update = !f.auto_update,
                     }
                 }
             }
             (0, Hit::Save) => self.save_form(),
             (0, Hit::OpenJson) => self.acts.push(Act::OpenJson),
+            (0, Hit::UpdCheck) => crate::updater::check(app(), true),
+            (0, Hit::UpdInstall) => crate::updater::install(app()),
+            (0, Hit::UpdPage) => {
+                let v = match crate::updater::snapshot() {
+                    (crate::updater::Status::Available, Some(i)) => i.version,
+                    _ => crate::updater::current_version(app()),
+                };
+                self.acts.push(Act::OpenUrl(crate::updater::release_page(Some(&v))));
+            }
             (2, Hit::Term) => {
                 if !self.copy_selection(true) {
                     self.paste();

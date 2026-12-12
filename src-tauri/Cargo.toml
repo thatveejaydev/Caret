@@ -1,11 +1,11 @@
 [package]
-name = "perch"
-version = "0.2.0"
+name = "caret"
+version = "0.0.1"
 edition = "2021"
 description = "Floating terminal bubble for Windows"
 
 [lib]
-name = "perch_lib"
+name = "caret_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
@@ -16,6 +16,7 @@ tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-single-instance = "2"
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-autostart = "2"
+tauri-plugin-updater = { version = "2", default-features = false, features = ["native-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 portable-pty = "0.9"

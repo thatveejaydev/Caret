@@ -100,7 +100,7 @@ impl Sessions {
         let home = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\".into());
         cmd.cwd(profile.cwd.clone().unwrap_or(home));
         cmd.env("COLORTERM", "truecolor");
-        cmd.env("TERM_PROGRAM", "perch");
+        cmd.env("TERM_PROGRAM", "caret");
         for (k, v) in &profile.env {
             cmd.env(k, v);
         }
