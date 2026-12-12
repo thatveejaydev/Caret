@@ -1,8 +1,8 @@
 # Changelog
 
-Each `## vX.Y.Z` section becomes the release notes shown in Caret's update screen.
+Each `## vX.Y.Z` section becomes the release notes on GitHub.
 
-## Unreleased
+## v0.0.3
 
 - Split panes: split right/down/auto (Alt+Shift+= / - / D), move with Alt+arrows, drag dividers to resize; layouts are saved with your tabs.
 - Command palette (Ctrl+Shift+P) for every action, shell, tab, theme and toggle.

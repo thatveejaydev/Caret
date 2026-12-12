@@ -1,6 +1,6 @@
 [package]
 name = "caret"
-version = "0.0.2"
+version = "0.0.3"
 edition = "2021"
 description = "Floating terminal bubble for Windows"
 
