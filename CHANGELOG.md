@@ -2,6 +2,15 @@
 
 Each `## vX.Y.Z` section becomes the release notes on GitHub.
 
+## Unreleased
+
+- Scripts: save the commands you keep retyping, grouped into collections with their own folder and shell. Open them with Ctrl+Shift+R, the ⌄ menu, the tray or the bubble menu.
+- Run a script in a new tab (click / Enter), in the active pane (Shift), or type it without running (Ctrl). Multi-line commands run one line per prompt.
+- Scripts show up in the command palette, searchable by name and description, with the current project's collection first.
+- A ▶ button left of the tabs lists the scripts for the current folder (and the folders above it); dimmed when there are none.
+- Save the selected text or the last command as a script from the tab menu or the palette.
+- Reorder by dragging or with Alt+Up/Down; `caret.exe --run "Collection/Script"` runs one from outside.
+
 ## v0.0.3
 
 - Split panes: split right/down/auto (Alt+Shift+= / - / D), move with Alt+arrows, drag dividers to resize; layouts are saved with your tabs.

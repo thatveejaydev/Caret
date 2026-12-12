@@ -53,6 +53,8 @@ pub struct Cb {
     input_at: Option<(u16, u16)>,
     cmd_start: Option<Instant>,
     cmd_text: String,
+    /// Last command line entered at a prompt (kept after it finishes).
+    pub last_cmd: String,
     /// Exit code from OSC 133;D, waiting for the prompt report that follows it.
     pending_exit: Option<i32>,
     /// cmd prints its prompt before every line of an echoing batch file: only trust a
@@ -502,6 +504,9 @@ impl Session {
                     cb.at_prompt = Some(false);
                     cb.cmd_start = Some(Instant::now());
                     cb.cmd_text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if !cb.cmd_text.is_empty() {
+                        cb.last_cmd = cb.cmd_text.clone();
+                    }
                     cb.input_at = None;
                     // Point the prompt's mark at the line the command was typed on.
                     if main {

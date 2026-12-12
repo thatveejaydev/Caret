@@ -21,7 +21,8 @@ A floating terminal bubble for Windows. Click the bubble (bottom-right) to open 
 | Open a link | `Ctrl`+click a URL |
 | Move the bubble | Drag it |
 | Bubble menu | Right-click the bubble |
-| Control from scripts | `caret.exe --toggle`, `--hide`, `--new`, `--settings`, `--updates` |
+| Saved scripts | `Ctrl+Shift+R`, the `⌄` menu, or search them in the command palette |
+| Control from scripts | `caret.exe --toggle`, `--hide`, `--new`, `--settings`, `--scripts`, `--updates`, `--run "Collection/Script"` |
 
 Shells are detected automatically: PowerShell 7, Windows PowerShell, cmd, Git Bash, MSYS2 (UCRT64/MINGW64/MSYS) and WSL distros.
 
@@ -39,6 +40,37 @@ Shells are detected automatically: PowerShell 7, Windows PowerShell, cmd, Git Ba
   ```
 
 Profile changes are picked up after restarting Caret (tray → Quit).
+
+## Scripts
+
+Save the commands you keep retyping, grouped into collections (usually one per project). Open the Scripts tab with `Ctrl+Shift+R`.
+
+- A **collection** has a name and, optionally, a folder and a shell. Its scripts run in that folder with that shell.
+- A **script** has a name, a command, and an optional description. It can set its own folder and shell. A command can have several lines: with folder tracking on, each line is sent when the shell is back at its prompt; otherwise all lines are sent at once.
+- **Click** (or `Enter`) runs a script in a new tab named after it. **Shift+click** (`Shift+Enter`) runs it in the active pane, changing to the script's folder first; if that pane is busy, the script runs in a new tab instead. **Ctrl+click** (`Ctrl+Enter`) types the command without running it.
+- In the palette (`Ctrl+Shift+P`), type part of a script's name or description and run it with `Enter` (`Shift+Enter` for the active pane). Collections whose folder matches the current tab are listed first.
+- The **▶ button left of the tabs** lists the scripts for the focused pane's folder: those whose folder (or their collection's) is that folder or contains it, closest first. It is dimmed when there are none, or when the shell doesn't report its folder (folder tracking; not WSL).
+- Drag rows to reorder scripts (also into another collection) or collections.
+- Keyboard in the Scripts tab: arrows to move, `←`/`→` to fold, `F2` to edit, `Del` to delete, `Alt+↑/↓` to reorder, `Ctrl+N` for a new script.
+- **Save command as script…** in a tab's right-click menu or the palette starts a new script from the selected text, or from the last command typed in that tab.
+- The bubble's right-click menu has a **Run script** submenu, and `caret.exe --run "Collection/Script"` (or just `--run "Script"`) runs one from outside Caret.
+
+Scripts are stored in `%APPDATA%\dev.caret.terminal\scripts.json`. Changes to the file show up right away:
+
+```json
+{
+  "collections": [
+    {
+      "name": "Caret",
+      "cwd": "~\\Desktop\\Terminal",
+      "profile": "pwsh",
+      "scripts": [
+        { "name": "dev", "command": "npm run dev", "description": "Run the app with the dev config" }
+      ]
+    }
+  ]
+}
+```
 
 ## Build
 

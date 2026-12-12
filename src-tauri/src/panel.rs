@@ -29,6 +29,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+mod scripts_view;
+use scripts_view::*;
+
 // ---- themes -----------------------------------------------------------------------
 
 struct Theme {
@@ -256,6 +259,24 @@ pub enum Cmd {
     SaveTabs,
     /// Show the panel at the tab holding this session.
     Focus(u32),
+    /// Open the Scripts tab.
+    Scripts,
+}
+
+/// Run a saved script in a new tab (bubble menu).
+pub fn run_script(cid: &str, sid: &str) {
+    show();
+    run_ui(|u| u.run_script(cid, sid, Target::NewTab));
+    invalidate();
+}
+
+/// Run a saved script by name, "Collection/Script" or "Script" (`caret.exe --run`). Thread-safe.
+pub fn run_named(spec: String) {
+    let _ = app().run_on_main_thread(move || {
+        show();
+        run_ui(|u| u.run_named(&spec));
+        invalidate();
+    });
 }
 
 pub fn run_cmd(cmd: Cmd) {
@@ -270,6 +291,10 @@ pub fn run_cmd(cmd: Cmd) {
         Cmd::Settings => {
             show();
             run_ui(|u| u.open_settings());
+        }
+        Cmd::Scripts => {
+            show();
+            run_ui(|u| u.open_scripts());
         }
         Cmd::Reposition => {
             if VISIBLE.load(Ordering::SeqCst) {
@@ -345,6 +370,32 @@ enum Hit {
     ThemeSelect,
     ProfRemove(usize),
     ProfAdd,
+    // Scripts tab
+    ScAddScript,
+    ScAddColl,
+    ScOpenJson,
+    /// Collection header (toggles collapse) and its "⋯" button.
+    ScHead(usize),
+    ScMore(usize),
+    /// Script row, its run button and its "⋯" button (collection, script).
+    ScRow(usize, usize),
+    ScPlay(usize, usize),
+    ScDots(usize, usize),
+    ScCtxBox,
+    ScCtxItem(u8),
+    EdField(usize),
+    EdSave,
+    EdCancel,
+    EdDelete,
+    EdColl,
+    EdShell,
+    // Folder-scripts dropdown (left of the tabs)
+    FdBtn,
+    /// The button while the current folder has no scripts.
+    FdOff,
+    FdBox,
+    FdItem(usize),
+    FdOpen,
 }
 
 /// A tab being dragged to a new position.
@@ -620,6 +671,7 @@ const CTX_REOPEN: u8 = 3;
 const CTX_COPY_PATH: u8 = 4;
 const CTX_CLOSE_OTHERS: u8 = 5;
 const CTX_CLOSE_RIGHT: u8 = 6;
+const CTX_SAVE_SCRIPT: u8 = 7;
 
 /// A tab as written to tabs.json (and kept for "reopen closed tab").
 #[derive(Clone, Serialize, Deserialize, Default, Debug)]
@@ -669,8 +721,11 @@ enum ConfirmAct {
     CloseTab(u32),
     ClosePane(u32),
     /// Close the tabs holding these sessions (and the Settings tab if true).
-    CloseTabs(Vec<u32>, bool),
+    /// Close the tabs holding these sessions, and the Settings / Scripts tabs if set.
+    CloseTabs(Vec<u32>, [bool; 2]),
     Paste(String),
+    DeleteScript(String, String),
+    DeleteCollection(String),
 }
 
 struct Confirm {
@@ -928,6 +983,8 @@ impl Field {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum FieldTarget {
     Settings(usize),
+    /// Script / collection editor field.
+    Editor(usize),
     Rename,
     Query,
     Find,
@@ -1058,6 +1115,7 @@ impl Form {
 enum Tab {
     Term(TermTab),
     Settings(Form),
+    Scripts(ScriptsView),
 }
 
 struct Menu {
@@ -1075,6 +1133,10 @@ struct Menu {
 enum Pick {
     Shell,
     Theme,
+    /// Script editor: collection / shell; "Move to…" a collection.
+    EdColl,
+    EdShell,
+    MoveTo,
 }
 
 /// What a launcher / command palette entry does.
@@ -1089,6 +1151,12 @@ enum MenuAction {
     /// Flip a boolean setting (index into `TOGGLES`).
     Toggle(usize),
     Run(PaletteCmd),
+    Scripts,
+    /// Run a saved script (collection id, script id).
+    RunScript(String, String),
+    EdColl(String),
+    EdShell(Option<String>),
+    MoveScript(String),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1116,6 +1184,7 @@ enum PaletteCmd {
     Hide,
     Updates,
     OpenJson,
+    SaveScript,
 }
 
 struct MenuEntry {
@@ -1227,6 +1296,18 @@ struct Ui {
     term_area: R,
     profiles: Option<Vec<Profile>>,
     acts: Vec<Act>,
+    /// Right-click menu in the Scripts tab.
+    sctx: Option<SCtx>,
+    /// Script lines waiting for their shell's prompt.
+    pending: Vec<Pending>,
+    /// Session of the terminal tab that was active last (scripts run there).
+    last_term: Option<u32>,
+    /// Ignore the next mouse-up (the click only closed a menu).
+    swallow_up: bool,
+    /// A Scripts row being dragged.
+    sdrag: Option<SDrag>,
+    /// Folder-scripts dropdown.
+    fdrop: Option<FDrop>,
 }
 
 impl Default for Ui {
@@ -1274,6 +1355,12 @@ impl Default for Ui {
             term_area: R::default(),
             profiles: None,
             acts: vec![],
+            sctx: None,
+            pending: vec![],
+            last_term: None,
+            swallow_up: false,
+            sdrag: None,
+            fdrop: None,
         }
     }
 }
@@ -1894,6 +1981,13 @@ fn extract(t: &mut Term, sel: Sel) -> String {
     out
 }
 
+/// Format for a menu / tab glyph. The gear is drawn small in Segoe UI Symbol, so it is
+/// scaled up to match the other icons.
+fn glyph_fmt(glyph: &str, size: f32) -> windows::Win32::Graphics::DirectWrite::IDWriteTextFormat {
+    let size = if glyph == "⚙" { size * 1.35 } else { size };
+    gfx::format("Segoe UI Symbol", size, false, Align::Center)
+}
+
 fn kind_icon(kind: &str) -> &'static str {
     match kind {
         "pwsh" | "powershell" => "❯",
@@ -1903,6 +1997,7 @@ fn kind_icon(kind: &str) -> &'static str {
         "msys2" => "M",
         "custom" => "★",
         "settings" => "⚙",
+        "scripts" => "▶",
         _ => "›",
     }
 }
@@ -2130,14 +2225,15 @@ impl Ui {
     fn close_tabs(&mut self, keep: usize, right_only: bool) {
         let targets: Vec<usize> = (0..self.tabs.len()).filter(|&i| if right_only { i > keep } else { i != keep }).collect();
         let mut ids = vec![];
-        let (mut settings, mut busy) = (false, false);
+        let (mut settings, mut busy) = ([false; 2], false);
         for &i in &targets {
             match &self.tabs[i] {
                 Tab::Term(t) => {
                     ids.push(t.panes[0].s.id);
                     busy |= t.busy();
                 }
-                Tab::Settings(_) => settings = true,
+                Tab::Settings(_) => settings[0] = true,
+                Tab::Scripts(_) => settings[1] = true,
             }
         }
         if targets.is_empty() {
@@ -2156,9 +2252,14 @@ impl Ui {
         self.close_tabs_now(&ids, settings);
     }
 
-    fn close_tabs_now(&mut self, ids: &[u32], settings: bool) {
-        if settings {
+    fn close_tabs_now(&mut self, ids: &[u32], settings: [bool; 2]) {
+        if settings[0] {
             if let Some(i) = self.tabs.iter().position(|t| matches!(t, Tab::Settings(_))) {
+                self.close_tab(i);
+            }
+        }
+        if settings[1] {
+            if let Some(i) = self.tabs.iter().position(|t| matches!(t, Tab::Scripts(_))) {
                 self.close_tab(i);
             }
         }
@@ -2370,6 +2471,8 @@ impl Ui {
             ConfirmAct::ClosePane(id) => self.close_pane(id),
             ConfirmAct::CloseTabs(ids, settings) => self.close_tabs_now(&ids, settings),
             ConfirmAct::Paste(text) => self.paste_term(text),
+            ConfirmAct::DeleteScript(c, s) => self.delete_item(&c, Some(&s)),
+            ConfirmAct::DeleteCollection(c) => self.delete_item(&c, None),
         }
     }
 
@@ -2580,6 +2683,7 @@ impl Ui {
             if let Tab::Term(t) = &mut self.tabs[i] {
                 t.bell = false;
                 t.seen = t.output();
+                self.last_term = Some(t.s.id);
             }
             self.active = i;
             self.selecting = false;
@@ -2673,6 +2777,7 @@ impl Ui {
                     f.fields[i].insert(&text);
                 }
             }
+            Some(Tab::Scripts(_)) => self.scripts_paste(&text),
             Some(Tab::Term(_)) => {
                 let lines: Vec<&str> = text.trim_end_matches(['\r', '\n']).lines().collect();
                 if lines.len() > 1 && store().get().warn_multiline_paste {
@@ -2750,6 +2855,7 @@ impl Ui {
                 }
                 return v;
             }
+            Some(p @ (Pick::EdColl | Pick::EdShell | Pick::MoveTo)) => return self.script_pick_entries(p),
             None => {}
         }
         let is_term = matches!(self.tabs.get(self.active), Some(Tab::Term(_)));
@@ -2784,6 +2890,7 @@ impl Ui {
                 cmd("Find", "Ctrl+Shift+F", P::Find);
                 cmd("Clear scrollback", "Ctrl+Shift+K", P::ClearScrollback);
                 cmd("Paste", "Ctrl+V", P::Paste);
+                cmd("Save command as script…", "", P::SaveScript);
             }
             cmd("Zoom in", "Ctrl+=", P::ZoomIn);
             cmd("Zoom out", "Ctrl+-", P::ZoomOut);
@@ -2792,10 +2899,19 @@ impl Ui {
             cmd("Check for updates", "", P::Updates);
             cmd("Open settings file (JSON)", "", P::OpenJson);
             v.push(e("Settings".into(), kind_icon("settings"), None, MenuAction::Settings));
+            v.push(e("Open Scripts".into(), kind_icon("scripts"), Some("Ctrl+Shift+R".into()), MenuAction::Scripts));
+            // Saved scripts: first when searching (that is how they are found), last otherwise.
+            let runs = self.script_entries();
+            if q.is_empty() {
+                v.extend(runs);
+            } else {
+                v.splice(0..0, runs);
+            }
             for (i, t) in self.tabs.iter().enumerate() {
                 let title = match t {
                     Tab::Term(t) => t.title(),
                     Tab::Settings(_) => "Settings".into(),
+                    Tab::Scripts(_) => "Scripts".into(),
                 };
                 let hint = (i < 9).then(|| format!("Ctrl+{}", i + 1));
                 v.push(e(format!("Switch to tab: {title}"), "⇥", hint, MenuAction::Switch(i)));
@@ -2817,10 +2933,15 @@ impl Ui {
             v.push(MenuEntry { label, glyph: kind_icon(&p.kind), hint, exe: p.icon.clone(), action: MenuAction::NewTab(p.id.clone()) });
         }
         if !palette {
+            v.push(e("Scripts".into(), kind_icon("scripts"), Some("Ctrl+Shift+R".into()), MenuAction::Scripts));
             v.push(e("Settings".into(), kind_icon("settings"), None, MenuAction::Settings));
         }
         if !q.is_empty() {
-            v.retain(|e| menu_match(&e.label, &q));
+            // Scripts are also found by their description.
+            v.retain(|e| match e.action {
+                MenuAction::RunScript(..) => menu_match(&format!("{} {}", e.label, e.hint.as_deref().unwrap_or("")), &q),
+                _ => menu_match(&e.label, &q),
+            });
         }
         v
     }
@@ -2864,6 +2985,27 @@ impl Ui {
                 });
                 self.toast(format!("{label}: {}", if on { "on" } else { "off" }));
             }
+            MenuAction::Scripts => self.open_scripts(),
+            MenuAction::RunScript(c, s) => {
+                let m = Mods::now();
+                let target = if m.shift { Target::Pane } else if m.ctrl { Target::Insert } else { Target::NewTab };
+                self.run_script(&c, &s, target);
+            }
+            MenuAction::EdColl(id) => {
+                if let Some(Tab::Scripts(v)) = self.tabs.get_mut(self.active) {
+                    if let Some(ed) = &mut v.edit {
+                        ed.coll = id;
+                    }
+                }
+            }
+            MenuAction::EdShell(p) => {
+                if let Some(Tab::Scripts(v)) = self.tabs.get_mut(self.active) {
+                    if let Some(ed) = &mut v.edit {
+                        ed.profile = p;
+                    }
+                }
+            }
+            MenuAction::MoveScript(to) => self.move_script_to(&to),
             MenuAction::Run(c) => match c {
                 P::NewTab => self.new_terminal(None),
                 P::ClosePane => self.request_close_pane(),
@@ -2891,6 +3033,7 @@ impl Ui {
                 P::Hide => self.acts.push(Act::Hide),
                 P::Updates => post(Cmd::Updates),
                 P::OpenJson => self.acts.push(Act::OpenJson),
+                P::SaveScript => self.save_command_as_script(self.active),
             },
         }
     }
@@ -3046,9 +3189,10 @@ impl Ui {
         self.tip_zones.clear();
         cv.begin(C::rgb(th().bg));
         self.paint_bar(&cv);
-        match self.tabs.get(self.active).map(|t| matches!(t, Tab::Term(_))) {
-            Some(true) => self.paint_term(&cv),
-            Some(false) => self.paint_settings(&cv),
+        match self.tabs.get(self.active) {
+            Some(Tab::Term(_)) => self.paint_term(&cv),
+            Some(Tab::Settings(_)) => self.paint_settings(&cv),
+            Some(Tab::Scripts(_)) => self.paint_scripts(&cv),
             None => {
                 let r = R::new(1.0, 1.0 + BAR_H, size.0 - 2.0, size.1 - 2.0 - BAR_H);
                 cv.text(
@@ -3060,7 +3204,9 @@ impl Ui {
             }
         }
         self.paint_menu(&cv);
+        self.paint_fdrop(&cv);
         self.paint_ctx(&cv);
+        self.paint_sctx(&cv);
         self.paint_toast(&cv);
         self.paint_tip(&cv);
         self.paint_confirm(&cv);
@@ -3100,18 +3246,21 @@ impl Ui {
         cv.fill(R::new(1.0, 1.0, w - 2.0, BAR_H), C::rgb(th().bar));
         cv.fill(R::new(1.0, BAR_H, w - 2.0, 1.0), C::rgb(th().border));
         let ui13 = gfx::ui(13.0);
-        let icon_fmt = gfx::format("Segoe UI Symbol", 12.0, false, Align::Center);
         let close_fmt = gfx::format("Segoe UI", 15.0, false, Align::Center);
         let y = cv.snap(1.0 + (BAR_H - 1.0 - 28.0) / 2.0);
         let mut x = 1.0 + 6.0;
-        // Space for the tabs: everything minus the three buttons and gaps.
-        let avail = (w - 2.0 - 12.0 - 28.0 * 3.0 - 4.0 * 3.0).max(60.0);
+        // Scripts for the current folder, left of the tabs.
+        let fd_w = self.paint_fd_button(cv, x, y);
+        x += fd_w;
+        // Space for the tabs: everything minus the buttons and gaps.
+        let avail = (w - 2.0 - 12.0 - fd_w - 28.0 * 3.0 - 4.0 * 3.0).max(60.0);
         let titles: Vec<(String, &str, bool, Option<String>)> = self
             .tabs
             .iter()
             .map(|t| match t {
                 Tab::Term(t) => (t.title(), kind_icon(&t.s.kind), !t.s.alive(), t.s.icon.clone()),
                 Tab::Settings(_) => ("Settings".to_string(), kind_icon("settings"), false, None),
+                Tab::Scripts(_) => ("Scripts".to_string(), kind_icon("scripts"), false, None),
             })
             .collect();
         let renaming = self.rename.as_ref().map(|(i, f)| (*i, f.value.clone(), f.caret16()));
@@ -3164,7 +3313,7 @@ impl Ui {
             let fg = if active || hover { th().text } else { th().muted };
             let ir = R::new(r.x + 9.0, r.y + 6.0, 16.0, 16.0);
             if !exe.as_deref().is_some_and(|p| cv.icon(p, ir)) {
-                cv.text(icon, &icon_fmt, R::new(r.x + 10.0, r.y, 14.0, 28.0), C::rgb(th().accent));
+                cv.text(icon, &glyph_fmt(icon, 12.0), R::new(r.x + 7.0, r.y, 20.0, 28.0), C::rgb(th().accent));
             }
             // Background tab activity: amber = bell, accent = new output.
             if let Tab::Term(t) = &self.tabs[i] {
@@ -3812,7 +3961,7 @@ impl Ui {
         let others = n_tabs > 1;
         let right = ctx.tab + 1 < n_tabs;
         let tail = 2.0 + others as u8 as f32 + right as u8 as f32;
-        let top = 2.0 + has_cwd as u8 as f32;
+        let top = 3.0 + has_cwd as u8 as f32;
         let mh = if is_term { 6.0 + ITEM * top + 9.0 + 18.0 + SW + 9.0 + ITEM * tail + 6.0 } else { 6.0 + ITEM * tail + 6.0 };
         let x = cv.snap(ctx.x.min(w - mw - 4.0).max(4.0));
         let y = cv.snap(ctx.y.min(h - mh - 4.0).max(4.0));
@@ -3846,6 +3995,7 @@ impl Ui {
             if has_cwd {
                 item(cv, &mut hits, &mut cy, CTX_COPY_PATH, "Copy folder path", "");
             }
+            item(cv, &mut hits, &mut cy, CTX_SAVE_SCRIPT, "Save command as script…", "");
             cv.fill(R::new(r.x + 10.0, cy + 4.0, r.w - 20.0, 1.0), C::rgb(th().border));
             cy += 9.0;
             cv.text("Color", &gfx::ui(11.0), R::new(r.x + 16.0, cy, r.w - 32.0, 18.0), C::rgb(th().muted));
@@ -3959,7 +4109,6 @@ impl Ui {
         if entries.is_empty() {
             cv.text("No matches", &ui13, R::new(r.x + 18.0, y, r.w - 36.0, 38.0), C::rgb(th().muted));
         }
-        let icon_fmt = gfx::format("Segoe UI Symbol", 13.0, false, Align::Center);
         for (i, MenuEntry { label, glyph: icon, hint, exe, .. }) in entries.iter().enumerate().skip(top).take(rows) {
             if sep && i == n_profiles {
                 cv.fill(R::new(r.x + 12.0, y + 6.0, r.w - 24.0, 1.0), C::rgb(th().border));
@@ -3971,7 +4120,7 @@ impl Ui {
             }
             let er = R::new(ir.x + 10.0, ir.y + 8.0, 16.0, 16.0);
             if !exe.as_deref().is_some_and(|p| cv.icon(p, er)) {
-                cv.text(icon, &icon_fmt, R::new(ir.x + 10.0, ir.y, 16.0, 32.0), C::rgb(th().accent));
+                cv.text(icon, &glyph_fmt(icon, 13.0), R::new(ir.x + 8.0, ir.y, 20.0, 32.0), C::rgb(th().accent));
             }
             cv.text(label, &ui13, R::new(ir.x + 36.0, ir.y, ir.w - 90.0, 32.0), C::rgb(th().text));
             if let Some(hint) = hint {
@@ -4027,6 +4176,22 @@ impl Ui {
                 .map(|(h, _)| *h)
                 .unwrap_or_default();
         }
+        if self.fdrop.is_some() {
+            if let Some((h, _)) = self.hits.iter().rev().find(|(h, r)| matches!(h, Hit::FdItem(_) | Hit::FdOpen) && r.contains(x, y)) {
+                return *h;
+            }
+            if let Some((h, _)) = self.hits.iter().find(|(h, r)| *h == Hit::FdBox && r.contains(x, y)) {
+                return *h;
+            }
+        }
+        if self.sctx.is_some() {
+            if let Some((h, _)) = self.hits.iter().rev().find(|(h, r)| matches!(h, Hit::ScCtxItem(_)) && r.contains(x, y)) {
+                return *h;
+            }
+            if let Some((h, _)) = self.hits.iter().find(|(h, r)| *h == Hit::ScCtxBox && r.contains(x, y)) {
+                return *h;
+            }
+        }
         // Tab context menu is the topmost overlay.
         if self.ctx.is_some() {
             if let Some((h, _)) = self.hits.iter().rev().find(|(h, r)| matches!(h, Hit::CtxItem(_) | Hit::CtxColor(_)) && r.contains(x, y)) {
@@ -4048,7 +4213,10 @@ impl Ui {
         self.hits
             .iter()
             .rev()
-            .find(|(h, r)| !matches!(h, Hit::MenuItem(_) | Hit::MenuBox | Hit::MenuQuery | Hit::CtxBox | Hit::CtxItem(_) | Hit::CtxColor(_)) && r.contains(x, y))
+            .find(|(h, r)| {
+                !matches!(h, Hit::MenuItem(_) | Hit::MenuBox | Hit::MenuQuery | Hit::CtxBox | Hit::CtxItem(_) | Hit::CtxColor(_) | Hit::ScCtxBox | Hit::ScCtxItem(_) | Hit::FdBox | Hit::FdItem(_) | Hit::FdOpen)
+                    && r.contains(x, y)
+            })
             .map(|(h, _)| *h)
             .unwrap_or_default()
     }
@@ -4135,6 +4303,10 @@ impl Ui {
                 Some(Tab::Settings(f)) => f.fields.get_mut(i),
                 _ => None,
             },
+            FieldTarget::Editor(i) => match self.tabs.get_mut(self.active) {
+                Some(Tab::Scripts(v)) => v.edit.as_mut().and_then(|e| e.fields.get_mut(i)),
+                _ => None,
+            },
             FieldTarget::Rename => self.rename.as_mut().map(|(_, f)| f),
             FieldTarget::Query => self.menu.as_mut().map(|m| &mut m.query),
             FieldTarget::Find => self.find.as_mut().map(|f| &mut f.field),
@@ -4145,6 +4317,7 @@ impl Ui {
     fn field_origin(&self, t: FieldTarget) -> f32 {
         let (hit, pad) = match t {
             FieldTarget::Settings(i) => (Hit::Field(i), 8.0),
+            FieldTarget::Editor(i) => (Hit::EdField(i), 8.0),
             FieldTarget::Rename => (Hit::Rename, 4.0),
             FieldTarget::Query => (Hit::MenuQuery, 10.0),
             FieldTarget::Find => (Hit::FindQuery, 8.0),
@@ -4155,8 +4328,7 @@ impl Ui {
     /// Click in a text field: place the caret (Shift extends), double-click selects a word,
     /// and dragging selects.
     fn field_click(&mut self, t: FieldTarget, x: f32, y: f32) {
-        let ui13 = gfx::ui(13.0);
-        let ox = self.field_origin(t);
+        let idx = self.field_hit16(t, x, y);
         let now = Instant::now();
         let (t0, lx, ly) = self.last_click;
         let dbl = now.duration_since(t0).as_millis() < unsafe { GetDoubleClickTime() } as u128
@@ -4166,7 +4338,6 @@ impl Ui {
         self.blink_on = true;
         let shift = Mods::now().shift;
         let Some(f) = self.field_mut(t) else { return };
-        let idx = gfx::hit_index(&f.value, &ui13, x - ox);
         let old = f.caret;
         f.set_caret16(idx);
         if dbl {
@@ -4214,6 +4385,26 @@ impl Ui {
         if self.ctx.is_some() && !matches!(hit, Hit::CtxBox | Hit::CtxItem(_) | Hit::CtxColor(_)) {
             self.ctx = None;
         }
+        // A click that only closes a Scripts menu or dropdown must not also run a script.
+        self.swallow_up = false;
+        if self.fdrop.is_some() && !matches!(hit, Hit::FdBox | Hit::FdItem(_) | Hit::FdOpen | Hit::FdBtn) {
+            self.fdrop = None;
+            self.swallow_up = true;
+        }
+        let on_scripts = matches!(self.tabs.get(self.active), Some(Tab::Scripts(_)));
+        if self.sctx.is_some() && !matches!(hit, Hit::ScCtxBox | Hit::ScCtxItem(_)) {
+            self.sctx = None;
+            self.swallow_up = true;
+        }
+        if on_scripts && self.menu.is_some() && !matches!(hit, Hit::MenuItem(_) | Hit::MenuBox | Hit::MenuQuery | Hit::MenuBtn) {
+            self.swallow_up = true;
+        }
+        if self.swallow_up {
+            // The click only closes the menu: don't also start a selection or drag (they
+            // capture the mouse until a mouse-up that is ignored).
+            self.menu = None;
+            return;
+        }
         if self.rename.is_some() {
             if hit == Hit::Rename {
                 if button == 0 {
@@ -4231,6 +4422,10 @@ impl Ui {
                 Hit::Field(i) => self.settings_focus(Some(i)),
                 _ => self.settings_focus(None),
             }
+        }
+        if on_scripts && button == 0 && !self.swallow_up {
+            self.scripts_mouse_down(hit, x, y);
+            self.scripts_drag_start(hit, x, y);
         }
         let mods = Mods::now();
         match (button, hit) {
@@ -4323,6 +4518,13 @@ impl Ui {
             }
             return;
         }
+        if std::mem::take(&mut self.swallow_up) {
+            self.acts.push(Act::Capture(false));
+            return;
+        }
+        if button == 0 && self.scripts_drag_end(y) {
+            return;
+        }
         let hit = self.hit_at(x, y);
         if self.sb_drag.take().is_some() {
             self.acts.push(Act::Capture(false));
@@ -4360,6 +4562,7 @@ impl Ui {
                         CTX_DUPLICATE => self.duplicate_tab(ctx.tab),
                         CTX_REOPEN => self.reopen_closed(),
                         CTX_COPY_PATH => self.copy_path(ctx.tab),
+                        CTX_SAVE_SCRIPT => self.save_command_as_script(ctx.tab),
                         CTX_CLOSE_OTHERS => self.close_tabs(ctx.tab, false),
                         CTX_CLOSE_RIGHT => self.close_tabs(ctx.tab, true),
                         _ => self.request_close(ctx.tab),
@@ -4374,6 +4577,25 @@ impl Ui {
                 }
                 _ => {}
             }
+            return;
+        }
+        if button == 0 && hit == Hit::FdBtn {
+            self.toggle_fdrop();
+            return;
+        }
+        if self.fdrop.is_some() {
+            if button == 0 {
+                self.fdrop_click(hit);
+            }
+            return;
+        }
+        if self.sctx.is_some() {
+            if let (0, Hit::ScCtxItem(id)) = (button, hit) {
+                self.sctx_run(id);
+            }
+            return;
+        }
+        if matches!(self.tabs.get(self.active), Some(Tab::Scripts(_))) && self.scripts_mouse_up(button, hit, x, y) {
             return;
         }
         match (button, hit) {
@@ -4499,11 +4721,12 @@ impl Ui {
             self.scroll_to_y(y);
             return true;
         }
+        if self.scripts_drag_move(x, y) {
+            return true;
+        }
         if let Some(t) = self.field_drag {
-            let ui13 = gfx::ui(13.0);
-            let ox = self.field_origin(t);
+            let idx = self.field_hit16(t, x, y);
             if let Some(f) = self.field_mut(t) {
-                let idx = gfx::hit_index(&f.value, &ui13, x - ox);
                 f.set_caret16(idx);
             }
             self.blink_on = true;
@@ -4590,11 +4813,18 @@ impl Ui {
 
     fn on_wheel(&mut self, delta: i32, x: f32, y: f32) {
         let notches = delta as f32 / 120.0;
+        if self.fdrop.is_some() && self.confirm.is_none() {
+            self.fdrop_wheel(delta);
+            return;
+        }
         if self.menu.is_some() && self.confirm.is_none() {
             self.menu_move(if delta > 0 { -1 } else { 1 } * notches.abs().round().max(1.0) as i32);
             return;
         }
         if self.confirm.is_some() || self.menu.is_some() || self.ctx.is_some() {
+            return;
+        }
+        if self.sctx.take().is_some() {
             return;
         }
         if Mods::now().ctrl {
@@ -4607,6 +4837,9 @@ impl Ui {
         let is_term = matches!(self.tabs.get(self.active), Some(Tab::Term(_)));
         if let Some(Tab::Settings(f)) = self.tabs.get_mut(self.active) {
             f.scroll -= notches * 48.0;
+        }
+        if matches!(self.tabs.get(self.active), Some(Tab::Scripts(_))) {
+            self.scripts_wheel(notches);
         }
         match is_term {
             true => {
@@ -4675,6 +4908,15 @@ impl Ui {
             }
             self.ctx = None;
         }
+        if self.sctx.is_some() {
+            self.sctx = None;
+            if vk == VK_ESCAPE {
+                return true;
+            }
+        }
+        if self.fdrop.is_some() && self.fdrop_key(vk, m) {
+            return true;
+        }
         if let Some((_, f)) = &mut self.rename {
             match vk {
                 VK_RETURN => self.commit_rename(),
@@ -4729,6 +4971,10 @@ impl Ui {
         }
         if shortcut && m.shift && letter(b'Z') {
             self.reopen_closed();
+            return true;
+        }
+        if shortcut && m.shift && letter(b'R') {
+            self.open_scripts();
             return true;
         }
         if shortcut && m.shift && letter(b'F') {
@@ -4830,8 +5076,12 @@ impl Ui {
         let kind = match self.tabs.get(self.active) {
             Some(Tab::Term(_)) => 1,
             Some(Tab::Settings(_)) => 2,
+            Some(Tab::Scripts(_)) => 3,
             None => 0,
         };
+        if kind == 3 {
+            return self.scripts_key(vk, m);
+        }
         if kind == 2 && vk == VK_RETURN {
             self.save_form();
             return true;
@@ -4889,6 +5139,7 @@ impl Ui {
                 }
                 false
             }
+            Some(Tab::Scripts(_)) => false,
             None => {
                 if vk == VK_RETURN {
                     self.new_terminal(None);
@@ -4945,6 +5196,7 @@ impl Ui {
                     }
                 }
             }
+            Some(Tab::Scripts(_)) => self.scripts_char(c),
             Some(Tab::Term(t)) => {
                 if !t.s.alive() {
                     let id = t.s.id;
@@ -5095,6 +5347,7 @@ impl Ui {
                         self.acts.push(Act::KillTimer(TIMER_TOAST));
                     }
                     TIMER_FIND => self.acts.push(Act::KillTimer(TIMER_FIND)),
+                    TIMER_PENDING => self.pump_pending(),
                     TIMER_TIP => {
                         self.acts.push(Act::KillTimer(TIMER_TIP));
                         self.tip = self.tip_key.clone().map(|t| (t, self.mouse.0, self.mouse.1));
@@ -5208,6 +5461,7 @@ impl Ui {
                 self.sb_drag = None;
                 self.tab_drag = None;
                 self.field_drag = None;
+                self.sdrag = None;
                 Some(LRESULT(0))
             }
             WM_CLOSE => {
@@ -5222,6 +5476,8 @@ impl Ui {
                 self.ctx = None;
                 self.rename = None;
                 self.confirm = None;
+                self.sctx = None;
+                self.fdrop = None;
                 self.focused = false;
                 Some(LRESULT(0))
             }

@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::sync::OnceLock;
 use tauri::{AppHandle, Manager};
-use windows::core::{w, PCWSTR};
+use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -37,6 +37,9 @@ const MENU_SETTINGS: usize = 2;
 const MENU_HIDE: usize = 3;
 const MENU_QUIT: usize = 4;
 const MENU_UPDATES: usize = 5;
+const MENU_SCRIPTS: usize = 6;
+/// Saved scripts are numbered from here in the menu.
+const MENU_SCRIPT_BASE: usize = 1000;
 
 #[derive(Default)]
 struct BubbleState {
@@ -439,6 +442,28 @@ fn show_menu(hwnd: HWND) {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
         let _ = AppendMenuW(menu, MF_STRING, MENU_NEW, w!("New terminal"));
+        // Scripts submenu: one submenu per collection.
+        let lib = APP.get().map(|a| crate::scripts::get(a.state::<crate::config::Store>().dir())).unwrap_or_default();
+        let mut ids: Vec<(String, String)> = vec![];
+        if let Ok(sub) = CreatePopupMenu() {
+            for c in &lib.collections {
+                let Ok(cm) = CreatePopupMenu() else { continue };
+                for s in &c.scripts {
+                    let label = HSTRING::from(s.name.replace('&', "&&"));
+                    let _ = AppendMenuW(cm, MF_STRING, MENU_SCRIPT_BASE + ids.len(), &label);
+                    ids.push((c.id.clone(), s.id.clone()));
+                }
+                if c.scripts.is_empty() {
+                    let _ = AppendMenuW(cm, MF_STRING | MF_GRAYED, 0, w!("(empty)"));
+                }
+                let _ = AppendMenuW(sub, MF_POPUP, cm.0 as usize, &HSTRING::from(c.name.replace('&', "&&")));
+            }
+            if !lib.collections.is_empty() {
+                let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
+            }
+            let _ = AppendMenuW(sub, MF_STRING, MENU_SCRIPTS, w!("Open Scripts…"));
+            let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("Run script"));
+        }
         let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("Settings"));
         let label = if BADGE.load(Ordering::SeqCst) { w!("Update available…") } else { w!("Check for updates…") };
         let _ = AppendMenuW(menu, MF_STRING, MENU_UPDATES, label);
@@ -455,6 +480,11 @@ fn show_menu(hwnd: HWND) {
             MENU_NEW => crate::panel::run_cmd(crate::panel::Cmd::NewTerminal),
             MENU_SETTINGS => crate::panel::run_cmd(crate::panel::Cmd::Settings),
             MENU_UPDATES => crate::panel::run_cmd(crate::panel::Cmd::Updates),
+            MENU_SCRIPTS => crate::panel::run_cmd(crate::panel::Cmd::Scripts),
+            n if n >= MENU_SCRIPT_BASE && n - MENU_SCRIPT_BASE < ids.len() => {
+                let (c, s) = &ids[n - MENU_SCRIPT_BASE];
+                crate::panel::run_script(c, s);
+            }
             MENU_HIDE => {
                 set_visible(false);
                 app.state::<crate::config::Store>().update(|s| s.bubble_visible = false);

@@ -387,6 +387,30 @@ impl Canvas {
         }
     }
 
+    /// Anti-aliased "play" triangle pointing right, centred in `r`, `h` tall, with softly
+    /// rounded corners.
+    pub fn play(&self, r: R, h: f32, c: C) {
+        let w = h * 0.86;
+        // The triangle's visual centre is a third of the way in from its flat side.
+        let x0 = r.x + (r.w - w) / 2.0 + w * 0.08;
+        let y0 = r.y + (r.h - h) / 2.0;
+        let edge = 1.2; // the rounded stroke adds half of this outside
+        let (x0, y0, w, h) = (x0 + edge / 2.0, y0 + edge / 2.0, w - edge, h - edge);
+        F.with(|f| unsafe {
+            let Ok(geo) = f.d2d.CreatePathGeometry() else { return };
+            let Ok(sink) = geo.Open() else { return };
+            sink.BeginFigure(Vector2 { X: x0, Y: y0 }, D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(Vector2 { X: x0 + w, Y: y0 + h / 2.0 });
+            sink.AddLine(Vector2 { X: x0, Y: y0 + h });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            if sink.Close().is_err() {
+                return;
+            }
+            self.rt.FillGeometry(&geo, self.brush(c), None);
+            self.rt.DrawGeometry(&geo, self.brush(c), edge, &f.round);
+        });
+    }
+
     pub fn text(&self, s: &str, fmt: &IDWriteTextFormat, r: R, c: C) {
         if s.is_empty() {
             return;

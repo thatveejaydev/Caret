@@ -5,6 +5,7 @@ mod keys;
 mod panel;
 mod profiles;
 mod pty;
+mod scripts;
 mod updater;
 
 use config::Store;
@@ -26,6 +27,16 @@ pub fn quit(app: &AppHandle) {
         std::thread::sleep(Duration::from_millis(300));
         app.exit(0);
     });
+}
+
+/// `--run <name>` or `--run=<name>`: the saved script to run.
+fn run_arg(args: &[String]) -> Option<String> {
+    let i = args.iter().position(|a| a == "--run" || a.starts_with("--run="))?;
+    let v = match args[i].strip_prefix("--run=") {
+        Some(v) => v.to_string(),
+        None => args.get(i + 1)?.clone(),
+    };
+    (!v.trim().is_empty()).then_some(v)
 }
 
 pub fn register_hotkey(app: &AppHandle, old: &str, new: &str) -> Result<(), String> {
@@ -59,11 +70,12 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let toggle = MenuItem::with_id(app, "toggle", "Open / hide panel", true, None::<&str>)?;
     let new_term = MenuItem::with_id(app, "new", "New terminal", true, None::<&str>)?;
     let bubble = MenuItem::with_id(app, "bubble", "Show / hide bubble", true, None::<&str>)?;
+    let scripts = MenuItem::with_id(app, "scripts", "Scripts", true, None::<&str>)?;
     let settings = MenuItem::with_id(app, "settings", "Settings", true, None::<&str>)?;
     let update = MenuItem::with_id(app, "update", "Check for updates…", true, None::<&str>)?;
     let quit_i = MenuItem::with_id(app, "quit", "Quit Caret", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(app, &[&toggle, &new_term, &bubble, &settings, &update, &sep, &quit_i])?;
+    let menu = Menu::with_items(app, &[&toggle, &new_term, &scripts, &bubble, &settings, &update, &sep, &quit_i])?;
     let _ = UPDATE_ITEM.set(update.clone());
     TrayIconBuilder::with_id("main")
         .icon(app.default_window_icon().cloned().expect("app icon"))
@@ -74,6 +86,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             "toggle" => panel::post(Cmd::Toggle),
             "new" => panel::post(Cmd::NewTerminal),
             "settings" => panel::post(Cmd::Settings),
+            "scripts" => panel::post(Cmd::Scripts),
             "update" => panel::post(Cmd::Updates),
             "bubble" => {
                 let vis = !bubble::is_visible();
@@ -169,12 +182,17 @@ fn selftest(app: AppHandle, cycles: u32) {
 pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|_app, args, _cwd| {
-            // Second launch: `caret.exe [--toggle|--hide|--new|--settings]` controls the running instance.
+            // Second launch: `caret.exe [--toggle|--hide|--new|--settings|--scripts]` controls the running instance.
+            if let Some(name) = run_arg(&args) {
+                panel::run_named(name);
+                return;
+            }
             panel::post(match args.get(1).map(String::as_str) {
                 Some("--toggle") => Cmd::Toggle,
                 Some("--hide") => Cmd::Hide,
                 Some("--new") => Cmd::NewTerminal,
                 Some("--settings") => Cmd::Settings,
+                Some("--scripts") => Cmd::Scripts,
                 Some("--updates") => Cmd::Updates,
                 _ => Cmd::Show,
             })
@@ -217,6 +235,10 @@ pub fn run() {
                 eprintln!("{e}");
             }
             updater::start_auto(&handle);
+            // First launch with `--run "Collection/Script"`: run it once the event loop starts.
+            if let Some(name) = run_arg(&std::env::args().collect::<Vec<_>>()) {
+                panel::run_named(name);
+            }
             if let Some(n) = std::env::var("CARET_SELFTEST").ok().and_then(|v| v.parse().ok()) {
                 selftest(handle.clone(), n);
             }
