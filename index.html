@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Perch</title>
+  </head>
+  <body>
+    <div id="app">
+      <header id="bar" data-tauri-drag-region>
+        <div id="tabs" role="tablist"></div>
+        <div class="bar-actions">
+          <button id="btn-new" class="icon-btn" title="New terminal (Ctrl+Shift+T)">+</button>
+          <button id="btn-menu" class="icon-btn" title="Open a shell, markdown or settings">
+            <svg width="10" height="10" viewBox="0 0 10 10"><path d="M1.5 3.5 5 7l3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+        </div>
+        <div class="spacer" data-tauri-drag-region></div>
+        <button id="btn-hide" class="icon-btn" title="Hide panel">
+          <svg width="10" height="10" viewBox="0 0 10 10"><path d="M1.5 5h7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+        </button>
+      </header>
+      <main id="panes"></main>
+      <div id="menu" class="menu hidden" role="menu">
+        <input id="menu-search" placeholder="Search shells…" autocomplete="off" spellcheck="false" />
+        <div id="menu-items"></div>
+      </div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
