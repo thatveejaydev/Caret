@@ -2219,6 +2219,11 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_NCCALCSIZE if wp.0 != 0 => return LRESULT(0),
         WM_NCLBUTTONDBLCLK if wp.0 == HTCAPTION as usize => return LRESULT(0), // no maximize
         WM_ERASEBKGND => return LRESULT(1),
+        // Never let Windows paint the (hidden) frame over our content when activation changes.
+        WM_NCPAINT => return LRESULT(0),
+        WM_NCACTIVATE => return DefWindowProcW(h, msg, wp, LPARAM(-1)),
+        // Alt taps must not enter menu mode (would swallow the next key).
+        WM_SYSCOMMAND if (wp.0 & 0xFFF0) == SC_KEYMENU as usize => return LRESULT(0),
         WM_GETMINMAXINFO => {
             let mmi = &mut *(lp.0 as *mut MINMAXINFO);
             let s = GetDpiForWindow(h).max(96) as f32 / 96.0;
