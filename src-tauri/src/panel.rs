@@ -16,7 +16,8 @@ use tauri::{AppHandle, Manager};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{
-    DwmExtendFrameIntoClientArea, DwmFlush, DwmSetWindowAttribute, DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED,
+    DwmExtendFrameIntoClientArea, DwmFlush, DwmSetWindowAttribute, DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_CAPTION_COLOR,
 };
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::DataExchange::*;
@@ -1537,6 +1538,7 @@ fn create_window() -> Option<HWND> {
         // No show/hide fade: it would animate the window before its first frame is painted.
         let off: i32 = 1;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &off as *const i32 as *const _, 4);
+        apply_frame_mode(hwnd);
         HWND_PANEL.store(hwnd.0 as isize, Ordering::SeqCst);
         let dpi = GetDpiForWindow(hwnd).max(96);
         run_ui(|u| {
@@ -1586,6 +1588,30 @@ fn position(h: HWND, from_settings: bool) {
     let (x, y, w, ht) = placement(current);
     unsafe {
         let _ = SetWindowPos(h, Some(HWND_TOPMOST), x, y, w, ht, SWP_NOACTIVATE);
+    }
+}
+
+/// While the window grows, DWM fills the area not yet painted using the window's light/dark
+/// mode (white by default). Match it to the theme so resize edges stay dark on dark themes.
+fn apply_frame_mode(h: HWND) {
+    static FOR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    let bg = th().bg;
+    let key = ((h.0 as u64) << 32) ^ bg as u64;
+    if FOR.swap(key, Ordering::SeqCst) == key {
+        return;
+    }
+    let (r, g, b) = ((bg >> 16) & 0xff, (bg >> 8) & 0xff, bg & 0xff);
+    let dark: i32 = (r * 299 + g * 587 + b * 114 < 128_000) as i32;
+    unsafe {
+        let p = &dark as *const i32 as *const _;
+        if DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, p, 4).is_err() {
+            // Windows 10 before 20H1 used attribute 19.
+            let _ = DwmSetWindowAttribute(h, windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(19), p, 4);
+        }
+        // Windows 11: the not-yet-painted area is filled with the caption colour, so use the
+        // exact theme background (COLORREF is 0x00BBGGRR). Ignored on Windows 10.
+        let cr: u32 = (b << 16) | (g << 8) | r;
+        let _ = DwmSetWindowAttribute(h, DWMWA_CAPTION_COLOR, &cr as *const u32 as *const _, 4);
     }
 }
 
@@ -2988,6 +3014,7 @@ impl Ui {
 
     fn paint(&mut self, h: HWND) {
         DIRTY.store(false, Ordering::SeqCst);
+        apply_frame_mode(h);
         let mut rc = RECT::default();
         unsafe {
             let _ = GetClientRect(h, &mut rc);
@@ -3250,9 +3277,12 @@ impl Ui {
                 let r = self.dividers[k].r;
                 self.hits.push((Hit::Divider(k), r));
             }
-            // Focused pane: a thin accent mark along its top edge.
+            // Focused pane: a small accent dot near its top-right corner, inset from the edges.
             let a = self.term_area;
-            cv.fill(R::new(a.x, a.y - 4.0, a.w - SCROLLBAR_W, 2.0), C(th().accent, 0.8));
+            let (d, inset) = (6.0, 10.0);
+            let x = cv.snap(a.x + a.w - inset - d);
+            let y = cv.snap(a.y + inset - 4.0);
+            cv.round(R::new(x, y, d, d), d / 2.0, C(th().accent, 0.9));
         }
         self.paint_find(cv);
     }
@@ -3453,7 +3483,9 @@ impl Ui {
         if sb_len > 0 && (hover_term || tab.scroll > 0) {
             let thumb = (track.h * rows as f32 / (rows as f32 + sb_len as f32)).max(20.0);
             let ty = track.y + (track.h - thumb) * (1.0 - tab.scroll as f32 / sb_len as f32);
-            cv.round(R::new(track.x + 1.0, ty, SCROLLBAR_W - 2.0, thumb), 4.0, C(th().border, 0.6));
+            // Thin visible thumb; the full SCROLLBAR_W column stays grabbable.
+            let w = 3.0;
+            cv.round(R::new(track.right() - w - 2.0, ty, w, thumb), w / 2.0, C(th().border, 0.6));
         }
         scr.set_scrollback(0);
         drop(term);
@@ -5060,8 +5092,13 @@ impl Ui {
                 repaint(h);
                 Some(LRESULT(0))
             }
+            // Paint synchronously while the window is being resized: waiting for WM_PAINT lets
+            // DWM show the newly exposed right/bottom strip unpainted (white) for a frame.
             WM_SIZE => {
-                repaint(h);
+                self.paint(h);
+                unsafe {
+                    let _ = ValidateRect(Some(h), None);
+                }
                 Some(LRESULT(0))
             }
             WM_MOVING if store().get().snap_edges => {
