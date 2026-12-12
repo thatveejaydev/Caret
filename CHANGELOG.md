@@ -2,7 +2,7 @@
 
 Each `## vX.Y.Z` section becomes the release notes on GitHub.
 
-## Unreleased
+## v0.0.4
 
 - Scripts: save the commands you keep retyping, grouped into collections with their own folder and shell. Open them with Ctrl+Shift+R, the ⌄ menu, the tray or the bubble menu.
 - Run a script in a new tab (click / Enter), in the active pane (Shift), or type it without running (Ctrl). Multi-line commands run one line per prompt.

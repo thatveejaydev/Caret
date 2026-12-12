@@ -79,7 +79,7 @@ Requirements: Rust (MSVC toolchain), VS Build Tools with C++, Node 20+ (only for
 ```powershell
 npm install
 $env:TAURI_SIGNING_PRIVATE_KEY = "$HOME\.tauri\caret.key"; $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = ""
-npx tauri build          # installer + .sig: src-tauri\target\release\bundle\nsis\Caret_0.0.3_x64-setup.exe
+npx tauri build          # installer + .sig: src-tauri\target\release\bundle\nsis\Caret_0.0.4_x64-setup.exe
 npm run dev             # development: runs as "Caret Dev" beside an installed Caret
 ```
 
