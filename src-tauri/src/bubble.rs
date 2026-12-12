@@ -1,5 +1,5 @@
 //! The floating bubble: a native Win32 layered window (no webview), painted in code
-//! with per-pixel alpha. Runs on the main thread inside Tauri's own message loop.
+//! with per-pixel alpha. Runs on the main thread inside Tauri's own message loop, like the panel.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -272,10 +272,7 @@ fn render(hwnd: HWND) {
 // ---- input --------------------------------------------------------------------
 
 fn spawn_toggle() {
-    if let Some(app) = APP.get() {
-        let app = app.clone();
-        tauri::async_runtime::spawn(async move { crate::panel::toggle(&app) });
-    }
+    crate::panel::toggle();
 }
 
 fn show_menu(hwnd: HWND) {
@@ -293,12 +290,8 @@ fn show_menu(hwnd: HWND) {
         let _ = DestroyMenu(menu);
         let Some(app) = APP.get().cloned() else { return };
         match cmd.0 as usize {
-            MENU_NEW => {
-                tauri::async_runtime::spawn(async move { crate::panel::show_with_action(&app, "new-terminal") });
-            }
-            MENU_SETTINGS => {
-                tauri::async_runtime::spawn(async move { crate::panel::show_with_action(&app, "settings") });
-            }
+            MENU_NEW => crate::panel::run_cmd(crate::panel::Cmd::NewTerminal),
+            MENU_SETTINGS => crate::panel::run_cmd(crate::panel::Cmd::Settings),
             MENU_HIDE => {
                 set_visible(false);
                 app.state::<crate::config::Store>().update(|s| s.bubble_visible = false);
@@ -314,11 +307,9 @@ fn save_position(hwnd: HWND) {
     unsafe {
         let _ = GetWindowRect(hwnd, &mut r);
     }
-    if let Some(app) = APP.get().cloned() {
-        tauri::async_runtime::spawn(async move {
-            app.state::<crate::config::Store>().update(|s| s.bubble_pos = Some((r.left, r.top)));
-            crate::panel::reposition(&app);
-        });
+    if let Some(app) = APP.get() {
+        app.state::<crate::config::Store>().update(|s| s.bubble_pos = Some((r.left, r.top)));
+        crate::panel::run_cmd(crate::panel::Cmd::Reposition);
     }
 }
 

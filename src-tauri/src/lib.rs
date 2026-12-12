@@ -1,142 +1,19 @@
 mod bubble;
 mod config;
+mod gfx;
+mod keys;
 mod panel;
 mod profiles;
 mod pty;
 
-use config::{Settings, Store};
-use panel::PanelState;
-use pty::{SessionInfo, Sessions};
+use config::Store;
+use panel::Cmd;
+use pty::Sessions;
 use std::time::{Duration, Instant};
-use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, RunEvent, State, WindowEvent};
+use tauri::{AppHandle, Manager, RunEvent};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
-
-type R<T> = Result<T, String>;
-
-// ---- commands (all async so they never block the UI thread) -----------------
-
-#[tauri::command]
-async fn list_profiles(store: State<'_, Store>) -> R<Vec<profiles::Profile>> {
-    let s = store.get();
-    tauri::async_runtime::spawn_blocking(move || profiles::all(&s)).await.map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn create_session(
-    app: AppHandle,
-    store: State<'_, Store>,
-    sessions: State<'_, Sessions>,
-    profile_id: Option<String>,
-    rows: u16,
-    cols: u16,
-) -> R<SessionInfo> {
-    let s = store.get();
-    let profile = tauri::async_runtime::spawn_blocking(move || profiles::find(&s, profile_id.as_deref()))
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or("no shell profiles found")?;
-    sessions.create(&app, &profile, rows, cols)
-}
-
-#[tauri::command]
-async fn list_sessions(sessions: State<'_, Sessions>) -> R<Vec<SessionInfo>> {
-    Ok(sessions.list())
-}
-
-#[tauri::command]
-async fn attach_session(
-    sessions: State<'_, Sessions>,
-    id: u32,
-    rows: u16,
-    cols: u16,
-    channel: Channel<InvokeResponseBody>,
-) -> R<()> {
-    sessions.get(id)?.attach(rows, cols, channel);
-    Ok(())
-}
-
-#[tauri::command]
-async fn write_session(sessions: State<'_, Sessions>, id: u32, data: String) -> R<()> {
-    sessions.get(id)?.write(data.as_bytes())
-}
-
-#[tauri::command]
-async fn resize_session(sessions: State<'_, Sessions>, id: u32, rows: u16, cols: u16) -> R<()> {
-    sessions.get(id)?.resize(rows, cols);
-    Ok(())
-}
-
-#[tauri::command]
-async fn ack_session(sessions: State<'_, Sessions>, id: u32, bytes: usize) -> R<()> {
-    if let Ok(s) = sessions.get(id) {
-        s.ack(bytes);
-    }
-    Ok(())
-}
-
-#[tauri::command]
-async fn close_session(sessions: State<'_, Sessions>, id: u32) -> R<()> {
-    sessions.close(id);
-    Ok(())
-}
-
-#[tauri::command]
-async fn get_settings(store: State<'_, Store>) -> R<Settings> {
-    Ok(store.get())
-}
-
-#[tauri::command]
-async fn save_settings(app: AppHandle, store: State<'_, Store>, settings: Settings) -> R<()> {
-    let old = store.get();
-    store.save(settings.clone())?;
-    if old.hotkey != settings.hotkey {
-        register_hotkey(&app, &old.hotkey, &settings.hotkey)?;
-    }
-    if old.bubble_visible != settings.bubble_visible {
-        bubble::set_visible(settings.bubble_visible);
-    }
-    Ok(())
-}
-
-#[tauri::command]
-async fn settings_path(store: State<'_, Store>) -> R<String> {
-    Ok(store.settings_path().to_string_lossy().into_owned())
-}
-
-#[tauri::command]
-async fn get_ui_state(store: State<'_, Store>) -> R<String> {
-    Ok(store.ui_state.lock().clone())
-}
-
-#[tauri::command]
-async fn set_ui_state(store: State<'_, Store>, state: String) -> R<()> {
-    store.set_ui_state(state)
-}
-
-/// Frontend finished restoring; returns an action queued before the panel existed.
-#[tauri::command]
-async fn panel_ready(panel: State<'_, PanelState>) -> R<Option<String>> {
-    panel.mark_ready();
-    Ok(panel.take_action())
-}
-
-#[tauri::command]
-async fn hide_panel(app: AppHandle) -> R<()> {
-    panel::hide(&app);
-    Ok(())
-}
-
-// ---- app ----------------------------------------------------------------------
-
-/// Run off the event-handler stack: building a webview window synchronously inside a
-/// Windows event callback can deadlock.
-fn later(app: &AppHandle, f: impl FnOnce(&AppHandle) + Send + 'static) {
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move { f(&app) });
-}
 
 pub fn quit(app: &AppHandle) {
     app.state::<Sessions>().close_all();
@@ -147,7 +24,7 @@ pub fn quit(app: &AppHandle) {
     });
 }
 
-fn register_hotkey(app: &AppHandle, old: &str, new: &str) -> R<()> {
+pub fn register_hotkey(app: &AppHandle, old: &str, new: &str) -> Result<(), String> {
     let gs = app.global_shortcut();
     if !old.trim().is_empty() {
         let _ = gs.unregister(old);
@@ -172,9 +49,9 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, e| match e.id.as_ref() {
-            "toggle" => later(app, |a| panel::toggle(a)),
-            "new" => later(app, |a| panel::show_with_action(a, "new-terminal")),
-            "settings" => later(app, |a| panel::show_with_action(a, "settings")),
+            "toggle" => panel::post(Cmd::Toggle),
+            "new" => panel::post(Cmd::NewTerminal),
+            "settings" => panel::post(Cmd::Settings),
             "bubble" => {
                 let vis = !bubble::is_visible();
                 bubble::set_visible(vis);
@@ -183,17 +60,18 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             "quit" => quit(app),
             _ => {}
         })
-        .on_tray_icon_event(|tray, e| {
+        .on_tray_icon_event(|_tray, e| {
             if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
-                later(tray.app_handle(), |a| panel::toggle(a));
+                panel::post(Cmd::Toggle);
             }
         })
         .build(app)?;
     Ok(())
 }
 
-/// PERCH_SELFTEST=N: open/destroy the panel N times and log timings, verify a shell
-/// session round-trips through the PTY and the vt100 model. Output: selftest.log.
+/// PERCH_SELFTEST=N: verify a shell session round-trips through the PTY and the vt100
+/// model for every detected profile, then open/destroy the panel N times.
+/// Output: selftest.log in the config directory.
 fn selftest(app: AppHandle, cycles: u32) {
     std::thread::spawn(move || {
         let log_path = app.state::<Store>().dir().join("selftest.log");
@@ -207,7 +85,6 @@ fn selftest(app: AppHandle, cycles: u32) {
         line(format!("selftest start pid={}", std::process::id()));
         std::thread::sleep(Duration::from_secs(2));
 
-        // PTY round trip for every detected shell.
         let settings = app.state::<Store>().get();
         let profs = profiles::all(&settings);
         line(format!("profiles: {}", profs.iter().map(|p| p.id.as_str()).collect::<Vec<_>>().join(", ")));
@@ -220,11 +97,9 @@ fn selftest(app: AppHandle, cycles: u32) {
             };
             let sessions = app.state::<Sessions>();
             let t0 = Instant::now();
-            let result = match sessions.create(&app, p, 24, 100) {
+            let result = match sessions.create(p, 24, 100, 1000) {
                 Err(e) => format!("FAIL ({e})"),
-                Ok(info) => {
-                    let s = sessions.get(info.id).unwrap();
-                    // wait for a prompt, then type
+                Ok(s) => {
                     while s.screen_text().trim().is_empty() && t0.elapsed() < Duration::from_secs(8) {
                         std::thread::sleep(Duration::from_millis(100));
                     }
@@ -239,7 +114,7 @@ fn selftest(app: AppHandle, cycles: u32) {
                         }
                         std::thread::sleep(Duration::from_millis(100));
                     }
-                    sessions.close(info.id);
+                    sessions.close(s.id);
                     match found {
                         Some(l) => format!("PASS ({l}, {} ms)", t0.elapsed().as_millis()),
                         None => format!("FAIL; screen:\n{}", s.screen_text().trim_end()),
@@ -249,16 +124,20 @@ fn selftest(app: AppHandle, cycles: u32) {
             line(format!("pty {}: {result}", p.id));
         }
 
+        let hold = std::env::var("PERCH_SELFTEST_HOLD").ok().and_then(|v| v.parse().ok()).unwrap_or(700);
         for i in 1..=cycles {
             let t0 = Instant::now();
-            panel::show(&app);
-            let ready = app.state::<PanelState>().wait_ready(Duration::from_secs(15));
-            let ms = ready.map(|r| r.duration_since(t0).as_millis() as i64).unwrap_or(-1);
-            let hold = std::env::var("PERCH_SELFTEST_HOLD").ok().and_then(|v| v.parse().ok()).unwrap_or(700);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let _ = app.run_on_main_thread(move || {
+                panel::show();
+                let _ = tx.send(());
+            });
+            let _ = rx.recv_timeout(Duration::from_secs(15));
+            let ms = t0.elapsed().as_millis();
             std::thread::sleep(Duration::from_millis(if i == 1 { hold } else { 700 }));
-            panel::destroy(&app);
-            std::thread::sleep(Duration::from_millis(2500));
-            line(format!("cycle {i}: panel ready in {ms} ms"));
+            panel::post(Cmd::Destroy);
+            std::thread::sleep(Duration::from_millis(1500));
+            line(format!("cycle {i}: panel shown in {ms} ms"));
         }
         line("selftest cycles done; panel destroyed, idling".into());
     });
@@ -266,60 +145,33 @@ fn selftest(app: AppHandle, cycles: u32) {
 
 pub fn run() {
     let builder = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+        .plugin(tauri_plugin_single_instance::init(|_app, args, _cwd| {
             // Second launch: `perch.exe [--toggle|--hide|--new|--settings]` controls the running instance.
-            let cmd = args.get(1).cloned().unwrap_or_default();
-            later(app, move |a| match cmd.as_str() {
-                "--toggle" => panel::toggle(a),
-                "--hide" => panel::hide(a),
-                "--new" => panel::show_with_action(a, "new-terminal"),
-                "--settings" => panel::show_with_action(a, "settings"),
-                _ => panel::show(a),
+            panel::post(match args.get(1).map(String::as_str) {
+                Some("--toggle") => Cmd::Toggle,
+                Some("--hide") => Cmd::Hide,
+                Some("--new") => Cmd::NewTerminal,
+                Some("--settings") => Cmd::Settings,
+                _ => Cmd::Show,
             })
         }))
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(|app, _shortcut, event| {
+                .with_handler(|_app, _shortcut, event| {
                     if event.state() == ShortcutState::Pressed {
-                        later(app, |a| panel::toggle(a));
+                        panel::post(Cmd::Toggle);
                     }
                 })
                 .build(),
         )
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
-        .plugin(tauri_plugin_opener::init())
         .manage(Sessions::default())
-        .manage(PanelState::default())
-        .invoke_handler(tauri::generate_handler![
-            list_profiles,
-            create_session,
-            list_sessions,
-            attach_session,
-            write_session,
-            resize_session,
-            ack_session,
-            close_session,
-            get_settings,
-            save_settings,
-            settings_path,
-            get_ui_state,
-            set_ui_state,
-            panel_ready,
-            hide_panel,
-        ])
-        .on_window_event(|window, event| {
-            if window.label() == panel::LABEL {
-                if let WindowEvent::CloseRequested { api, .. } = event {
-                    api.prevent_close();
-                    panel::hide(window.app_handle());
-                }
-            }
-        })
         .setup(|app| {
             let handle = app.handle().clone();
             let store = Store::load(&handle);
             let s = store.get();
             app.manage(store);
+            panel::init(&handle);
 
             // Warm the profile cache off the UI thread (WSL enumeration is slow).
             let warm = s.clone();
@@ -342,7 +194,7 @@ pub fn run() {
 
     let app = builder.build(tauri::generate_context!()).expect("error while building Perch");
     app.run(|app, event| match event {
-        // The app lives in the tray: destroying the last window must not quit it.
+        // The app lives in the tray: it has no Tauri windows at all.
         RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
         RunEvent::Exit => app.state::<Sessions>().close_all(),
         _ => {}

@@ -1,6 +1,6 @@
 [package]
 name = "perch"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Floating terminal bubble for Windows"
 
@@ -16,12 +16,12 @@ tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-single-instance = "2"
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-autostart = "2"
-tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 portable-pty = "0.9"
 vt100 = "0.18"
 parking_lot = "0.12"
+windows-numerics = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = [
@@ -36,6 +36,16 @@ windows = { version = "0.61", features = [
   "Win32_System_Registry",
   "Win32_UI_Shell",
   "Win32_Storage_FileSystem",
+  "Win32_Graphics_Direct2D",
+  "Win32_Graphics_Direct2D_Common",
+  "Win32_Graphics_DirectWrite",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_Graphics_Dwm",
+  "Win32_System_Com",
+  "Win32_System_DataExchange",
+  "Win32_System_Memory",
+  "Win32_System_Ole",
+  "Win32_UI_Controls",
 ] }
 
 [profile.release]

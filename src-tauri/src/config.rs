@@ -1,4 +1,4 @@
-//! Settings (settings.json) and UI state (ui-state.json) persistence.
+//! Settings persistence (settings.json).
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -27,10 +27,10 @@ pub struct Settings {
     pub font_size: u16,
     /// Global hotkey that toggles the panel, e.g. "Alt+`". Empty disables it.
     pub hotkey: String,
-    /// Seconds the hidden panel stays alive before its webview is destroyed.
+    /// Seconds the hidden panel window is kept before it is destroyed to free memory.
     pub grace_seconds: u64,
-    /// v1 fallback: never destroy the panel while terminal sessions exist.
-    pub keep_panel_while_sessions: bool,
+    /// Scrollback lines kept per terminal.
+    pub scrollback: usize,
     /// Bubble diameter in logical pixels.
     pub bubble_size: u32,
     /// Panel size in logical pixels.
@@ -51,8 +51,8 @@ impl Default for Settings {
             font_family: "Cascadia Mono, Cascadia Code, Consolas, monospace".into(),
             font_size: 13,
             hotkey: "Alt+`".into(),
-            grace_seconds: 120,
-            keep_panel_while_sessions: false,
+            grace_seconds: 60,
+            scrollback: 3000,
             bubble_size: 52,
             panel_width: 760,
             panel_height: 480,
@@ -67,7 +67,6 @@ impl Default for Settings {
 pub struct Store {
     dir: PathBuf,
     pub settings: Mutex<Settings>,
-    pub ui_state: Mutex<String>,
 }
 
 impl Store {
@@ -89,8 +88,7 @@ impl Store {
                 s
             }
         };
-        let ui_state = std::fs::read_to_string(dir.join("ui-state.json")).unwrap_or_default();
-        Self { dir, settings: Mutex::new(settings), ui_state: Mutex::new(ui_state) }
+        Self { dir, settings: Mutex::new(settings) }
     }
 
     pub fn settings_path(&self) -> PathBuf {
@@ -115,12 +113,6 @@ impl Store {
         let mut s = self.get();
         f(&mut s);
         let _ = self.save(s);
-    }
-
-    pub fn set_ui_state(&self, json: String) -> Result<(), String> {
-        write_atomic(&self.dir.join("ui-state.json"), json.as_bytes())?;
-        *self.ui_state.lock() = json;
-        Ok(())
     }
 }
 
