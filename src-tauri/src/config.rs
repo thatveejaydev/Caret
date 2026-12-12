@@ -64,6 +64,12 @@ pub struct Settings {
     pub snap_edges: bool,
     /// Panel size per monitor (logical pixels), keyed by monitor device name.
     pub panel_sizes: std::collections::BTreeMap<String, (u32, u32)>,
+    /// Windows notification when a long command finishes out of sight.
+    pub notify_on_finish: bool,
+    /// Minimum run time (seconds) for that notification.
+    pub notify_after_seconds: u64,
+    /// Hide the bubble while a fullscreen app is in front.
+    pub hide_bubble_fullscreen: bool,
 }
 
 impl Default for Settings {
@@ -93,6 +99,9 @@ impl Default for Settings {
             opacity: 100,
             snap_edges: true,
             panel_sizes: Default::default(),
+            notify_on_finish: true,
+            notify_after_seconds: 10,
+            hide_bubble_fullscreen: true,
         }
     }
 }

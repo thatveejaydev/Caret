@@ -9,7 +9,7 @@ use crate::profiles::{self, Profile};
 use crate::pty::{Session, Sessions, Term};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use tauri::{AppHandle, Manager};
@@ -146,6 +146,7 @@ const TIMER_DESTROY: usize = 3;
 const TIMER_STATUS: usize = 4;
 const TIMER_FLASH: usize = 5;
 const TIMER_FIND: usize = 6;
+const TIMER_TIP: usize = 7;
 
 static HWND_PANEL: AtomicIsize = AtomicIsize::new(0);
 static VISIBLE: AtomicBool = AtomicBool::new(false);
@@ -200,6 +201,40 @@ pub fn notify_output(settled: bool, bell: bool) {
     notify();
 }
 
+/// Session whose "command finished" notification was shown last (a click focuses it).
+static LAST_NOTIFIED: AtomicU32 = AtomicU32::new(0);
+
+/// Thread-safe: a command finished in session `id` (from the PTY reader).
+pub fn command_finished(id: u32, f: crate::pty::Finished) {
+    let Some(app) = APP.get() else { return };
+    let _ = app.run_on_main_thread(move || {
+        run_ui(|u| u.on_command_finished(id, f));
+        invalidate();
+    });
+}
+
+/// A notification was clicked: show the panel at the session that finished.
+pub fn notification_clicked() {
+    post(Cmd::Focus(LAST_NOTIFIED.load(Ordering::SeqCst)));
+}
+
+fn ellipsize(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        s.chars().take(max - 1).collect::<String>() + "…"
+    }
+}
+
+fn fmt_duration(ms: u64) -> String {
+    let s = ms / 1000;
+    match s {
+        0..=59 => format!("{s}s"),
+        60..=3599 => format!("{}m {}s", s / 60, s % 60),
+        _ => format!("{}h {}m", s / 3600, s / 60 % 60),
+    }
+}
+
 /// Thread-safe: run a panel command on the UI thread.
 pub fn post(cmd: Cmd) {
     let _ = app().run_on_main_thread(move || run_cmd(cmd));
@@ -218,6 +253,8 @@ pub enum Cmd {
     Updates,
     /// Write tabs.json now (before quitting).
     SaveTabs,
+    /// Show the panel at the tab holding this session.
+    Focus(u32),
 }
 
 pub fn run_cmd(cmd: Cmd) {
@@ -244,6 +281,10 @@ pub fn run_cmd(cmd: Cmd) {
         Cmd::SaveTabs => {
             run_ui(|u| u.save_tabs());
         }
+        Cmd::Focus(id) => {
+            show();
+            run_ui(|u| u.focus_session(id));
+        }
         Cmd::Updates => {
             show();
             run_ui(|u| {
@@ -267,6 +308,10 @@ pub fn run_cmd(cmd: Cmd) {
 enum Hit {
     #[default]
     None,
+    /// An unfocused split pane (index into the tab's panes).
+    Pane(usize),
+    /// A divider between panes (index into `Ui::dividers`).
+    Divider(usize),
     Tab(usize),
     TabClose(usize),
     New,
@@ -343,11 +388,145 @@ impl Sel {
     }
 }
 
-struct TermTab {
+/// One terminal in a tab (a tab holds one or more split panes).
+struct Pane {
     s: Arc<Session>,
     scroll: usize,
     last_total: u64,
     sel: Option<Sel>,
+}
+
+impl Pane {
+    fn new(s: Arc<Session>) -> Self {
+        Pane { s, scroll: 0, last_total: 0, sel: None }
+    }
+}
+
+/// Space between split panes (DIPs); the divider line runs down its middle.
+const PANE_GAP: f32 = 12.0;
+/// Smallest pane a split may create.
+const MIN_PANE_COLS: u16 = 20;
+const MIN_PANE_ROWS: u16 = 5;
+
+/// Split layout of a tab. Leaves hold session ids.
+#[derive(Clone, Debug, PartialEq)]
+enum Node {
+    Leaf(u32),
+    /// `side`: children side by side (vertical divider); otherwise stacked.
+    Split { side: bool, ratio: f32, a: Box<Node>, b: Box<Node> },
+}
+
+/// A divider between two panes, for dragging.
+#[derive(Clone, Debug)]
+struct Divider {
+    path: Vec<bool>,
+    parent: R,
+    side: bool,
+    r: R,
+}
+
+impl Node {
+    fn leaves(&self, out: &mut Vec<u32>) {
+        match self {
+            Node::Leaf(id) => out.push(*id),
+            Node::Split { a, b, .. } => {
+                a.leaves(out);
+                b.leaves(out);
+            }
+        }
+    }
+
+    /// Lay out the panes in `area`. `snap` rounds a coordinate to whole pixels.
+    fn layout(&self, area: R, snap: &dyn Fn(f32) -> f32, path: &mut Vec<bool>, rects: &mut Vec<(u32, R)>, divs: &mut Vec<Divider>) {
+        match self {
+            Node::Leaf(id) => rects.push((*id, area)),
+            Node::Split { side, ratio, a, b } => {
+                let (ra, rb, dr) = if *side {
+                    let wa = snap(((area.w - PANE_GAP) * ratio).max(0.0));
+                    let bx = area.x + wa + PANE_GAP;
+                    (
+                        R::new(area.x, area.y, wa, area.h),
+                        R::new(bx, area.y, (area.right() - bx).max(0.0), area.h),
+                        R::new(area.x + wa, area.y, PANE_GAP, area.h),
+                    )
+                } else {
+                    let ha = snap(((area.h - PANE_GAP) * ratio).max(0.0));
+                    let by = area.y + ha + PANE_GAP;
+                    (
+                        R::new(area.x, area.y, area.w, ha),
+                        R::new(area.x, by, area.w, (area.bottom() - by).max(0.0)),
+                        R::new(area.x, area.y + ha, area.w, PANE_GAP),
+                    )
+                };
+                divs.push(Divider { path: path.clone(), parent: area, side: *side, r: dr });
+                path.push(false);
+                a.layout(ra, snap, path, rects, divs);
+                path.pop();
+                path.push(true);
+                b.layout(rb, snap, path, rects, divs);
+                path.pop();
+            }
+        }
+    }
+
+    /// Replace leaf `id` with a split of it and `new` (new pane second).
+    fn split_leaf(&mut self, id: u32, new: u32, side: bool) -> bool {
+        match self {
+            Node::Leaf(l) if *l == id => {
+                *self = Node::Split { side, ratio: 0.5, a: Box::new(Node::Leaf(id)), b: Box::new(Node::Leaf(new)) };
+                true
+            }
+            Node::Leaf(_) => false,
+            Node::Split { a, b, .. } => a.split_leaf(id, new, side) || b.split_leaf(id, new, side),
+        }
+    }
+
+    /// The layout without leaf `id` (its sibling takes its place). None if nothing is left.
+    fn without(self, id: u32) -> Option<Node> {
+        match self {
+            Node::Leaf(l) => (l != id).then_some(Node::Leaf(l)),
+            Node::Split { side, ratio, a, b } => match (a.without(id), b.without(id)) {
+                (Some(a), Some(b)) => Some(Node::Split { side, ratio, a: Box::new(a), b: Box::new(b) }),
+                (Some(n), None) | (None, Some(n)) => Some(n),
+                (None, None) => None,
+            },
+        }
+    }
+
+    fn at_mut(&mut self, path: &[bool]) -> Option<&mut Node> {
+        match (path.split_first(), self) {
+            (None, n) => Some(n),
+            (Some((&second, rest)), Node::Split { a, b, .. }) => if second { b } else { a }.at_mut(rest),
+            _ => None,
+        }
+    }
+}
+
+/// Pane to move focus to from `cur` in direction (dx, dy): the nearest pane on that side,
+/// preferring the one that overlaps most.
+fn neighbor(rects: &[(u32, R)], cur: R, dx: i32, dy: i32) -> Option<u32> {
+    let overlap = |a0: f32, a1: f32, b0: f32, b1: f32| (a1.min(b1) - a0.max(b0)).max(0.0);
+    rects
+        .iter()
+        .filter_map(|&(id, r)| {
+            let (dist, ov) = match (dx, dy) {
+                (-1, _) => (cur.x - r.right(), overlap(cur.y, cur.bottom(), r.y, r.bottom())),
+                (1, _) => (r.x - cur.right(), overlap(cur.y, cur.bottom(), r.y, r.bottom())),
+                (_, -1) => (cur.y - r.bottom(), overlap(cur.x, cur.right(), r.x, r.right())),
+                _ => (r.y - cur.bottom(), overlap(cur.x, cur.right(), r.x, r.right())),
+            };
+            (dist >= -1.0 && ov > 0.0).then_some((id, dist, ov))
+        })
+        .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap().then(b.2.partial_cmp(&a.2).unwrap()))
+        .map(|(id, ..)| id)
+}
+
+/// A terminal tab: its panes, their layout, and tab-level state. Derefs to the focused pane.
+struct TermTab {
+    panes: Vec<Pane>,
+    /// Index into `panes` of the focused pane.
+    focus: usize,
+    layout: Node,
     /// User-chosen name (overrides the shell's title).
     name: Option<String>,
     /// Tab colour (0xRRGGBB).
@@ -358,15 +537,66 @@ struct TermTab {
     bell: bool,
 }
 
+impl std::ops::Deref for TermTab {
+    type Target = Pane;
+    fn deref(&self) -> &Pane {
+        &self.panes[self.focus]
+    }
+}
+
+impl std::ops::DerefMut for TermTab {
+    fn deref_mut(&mut self) -> &mut Pane {
+        &mut self.panes[self.focus]
+    }
+}
+
 impl TermTab {
     fn new(s: Arc<Session>) -> Self {
-        TermTab { s, scroll: 0, last_total: 0, sel: None, name: None, color: None, seen: 0, bell: false }
+        let layout = Node::Leaf(s.id);
+        TermTab { panes: vec![Pane::new(s)], focus: 0, layout, name: None, color: None, seen: 0, bell: false }
+    }
+    fn pane_index(&self, id: u32) -> Option<usize> {
+        self.panes.iter().position(|p| p.s.id == id)
+    }
+    fn saved_node(&self, n: &Node) -> SavedNode {
+        match n {
+            Node::Leaf(id) => {
+                let s = self.pane_index(*id).map(|i| &self.panes[i].s);
+                SavedNode::Pane {
+                    profile_id: s.map(|s| s.profile_id.clone()).unwrap_or_default(),
+                    cwd: s.and_then(|s| s.cwd()),
+                    focused: s.is_some_and(|s| s.id == self.s.id),
+                }
+            }
+            Node::Split { side, ratio, a, b } => SavedNode::Split {
+                side: *side,
+                ratio: *ratio,
+                a: Box::new(self.saved_node(a)),
+                b: Box::new(self.saved_node(b)),
+            },
+        }
     }
     fn saved(&self) -> SavedTab {
-        SavedTab { profile_id: self.s.profile_id.clone(), name: self.name.clone(), color: self.color, cwd: self.s.cwd() }
+        SavedTab {
+            profile_id: self.s.profile_id.clone(),
+            name: self.name.clone(),
+            color: self.color,
+            cwd: self.s.cwd(),
+            layout: (self.panes.len() > 1).then(|| self.saved_node(&self.layout)),
+        }
     }
     fn title(&self) -> String {
         self.name.clone().unwrap_or_else(|| self.s.title())
+    }
+    /// Output bytes of all panes (activity dot).
+    fn output(&self) -> u64 {
+        self.panes.iter().map(|p| p.s.output.load(Ordering::Relaxed)).sum()
+    }
+    fn busy(&self) -> bool {
+        self.panes.iter().any(|p| p.s.busy())
+    }
+    fn cwds(&self) -> Vec<Option<String>> {
+        self.panes.iter().map(|p| p.s.cwd()).collect()
     }
 }
 
@@ -386,6 +616,9 @@ const CTX_RENAME: u8 = 0;
 const CTX_DUPLICATE: u8 = 1;
 const CTX_CLOSE: u8 = 2;
 const CTX_REOPEN: u8 = 3;
+const CTX_COPY_PATH: u8 = 4;
+const CTX_CLOSE_OTHERS: u8 = 5;
+const CTX_CLOSE_RIGHT: u8 = 6;
 
 /// A tab as written to tabs.json (and kept for "reopen closed tab").
 #[derive(Clone, Serialize, Deserialize, Default, Debug)]
@@ -395,6 +628,28 @@ struct SavedTab {
     name: Option<String>,
     color: Option<u32>,
     cwd: Option<String>,
+    /// Split layout (absent for a single pane, and in files from before split panes).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    layout: Option<SavedNode>,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase", tag = "type")]
+enum SavedNode {
+    #[serde(rename_all = "camelCase")]
+    Pane {
+        profile_id: String,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default)]
+        focused: bool,
+    },
+    Split {
+        side: bool,
+        ratio: f32,
+        a: Box<SavedNode>,
+        b: Box<SavedNode>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -411,6 +666,9 @@ fn tabs_path() -> std::path::PathBuf {
 /// What a confirmation dialog does when accepted.
 enum ConfirmAct {
     CloseTab(u32),
+    ClosePane(u32),
+    /// Close the tabs holding these sessions (and the Settings tab if true).
+    CloseTabs(Vec<u32>, bool),
     Paste(String),
 }
 
@@ -675,7 +933,7 @@ enum FieldTarget {
 }
 
 /// Fields 0..BASE_FIELDS are fixed settings; after them come 4 per custom shell.
-const BASE_FIELDS: usize = 6;
+const BASE_FIELDS: usize = 7;
 const PROF_FIELDS: usize = 4;
 
 /// Checkbox order in the settings form.
@@ -689,6 +947,9 @@ const CHK_INHERIT_CWD: usize = 6;
 const CHK_CONFIRM_BUSY: usize = 7;
 const CHK_INTEGRATION: usize = 8;
 const CHK_SNAP: usize = 9;
+const CHK_NOTIFY: usize = 10;
+const CHK_HIDE_FULLSCREEN: usize = 11;
+const N_CHECKS: usize = 12;
 
 const THEMES: [(&str, &str); 4] = [("dark", "Dark"), ("light", "Light"), ("midnight", "Midnight"), ("warm", "Warm")];
 
@@ -726,7 +987,7 @@ fn split_args(s: &str) -> Vec<String> {
 struct Form {
     fields: Vec<Field>,
     profile: Option<String>,
-    checks: [bool; 10],
+    checks: [bool; N_CHECKS],
     theme: String,
     /// Environment of each custom shell (not editable here; kept as is).
     prof_env: Vec<std::collections::BTreeMap<String, String>>,
@@ -747,11 +1008,12 @@ impl Form {
             Field::new("Free memory after the panel is hidden for (seconds)", s.grace_seconds.to_string()),
             Field::new("Scrollback lines", s.scrollback.to_string()),
             Field::new("Panel opacity (30-100 %)", s.opacity.clamp(30, 100).to_string()),
+            Field::new("Notify when a command ran longer than (seconds)", s.notify_after_seconds.to_string()),
         ];
         for c in &s.custom_profiles {
             fields.extend(Self::prof_fields(&c.name, &c.command, &join_args(&c.args), c.cwd.as_deref().unwrap_or("")));
         }
-        let mut checks = [false; 10];
+        let mut checks = [false; N_CHECKS];
         checks[CHK_BUBBLE] = s.bubble_visible;
         checks[CHK_AUTOSTART] = app().autolaunch().is_enabled().unwrap_or(false);
         checks[CHK_AUTO_UPDATE] = s.auto_check_updates;
@@ -762,6 +1024,8 @@ impl Form {
         checks[CHK_CONFIRM_BUSY] = s.confirm_close_busy;
         checks[CHK_INTEGRATION] = s.shell_integration;
         checks[CHK_SNAP] = s.snap_edges;
+        checks[CHK_NOTIFY] = s.notify_on_finish;
+        checks[CHK_HIDE_FULLSCREEN] = s.hide_bubble_fullscreen;
         Form {
             fields,
             profile: s.default_profile.clone(),
@@ -798,12 +1062,108 @@ enum Tab {
 struct Menu {
     query: Field,
     sel: usize,
+    /// First visible entry (the list scrolls when it doesn't fit).
+    top: usize,
+    /// Command palette (all actions) rather than the shell launcher.
+    palette: bool,
+    /// A settings dropdown (anchored under its select box) instead of a searchable list.
+    pick: Option<(Pick, R)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Pick {
+    Shell,
+    Theme,
+}
+
+/// What a launcher / command palette entry does.
+#[derive(Clone, Debug)]
+enum MenuAction {
+    NewTab(String),
+    Settings,
+    Switch(usize),
+    Theme(&'static str),
+    /// Default shell (None = first detected).
+    DefaultShell(Option<String>),
+    /// Flip a boolean setting (index into `TOGGLES`).
+    Toggle(usize),
+    Run(PaletteCmd),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PaletteCmd {
+    NewTab,
+    ClosePane,
+    CloseTab,
+    CloseOthers,
+    CloseRight,
+    CopyPath,
+    Reopen,
+    Duplicate,
+    Rename,
+    SplitRight,
+    SplitDown,
+    SplitAuto,
+    PrevPrompt,
+    NextPrompt,
+    Find,
+    ClearScrollback,
+    Paste,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    Hide,
+    Updates,
+    OpenJson,
+}
+
+struct MenuEntry {
+    label: String,
+    glyph: &'static str,
+    hint: Option<String>,
+    exe: Option<String>,
+    action: MenuAction,
+}
+
+/// Settings the palette can flip directly.
+const TOGGLES: [(&str, fn(&mut Settings) -> &mut bool); 7] = [
+    ("Show the floating bubble", |s| &mut s.bubble_visible),
+    ("Hide the bubble during fullscreen apps", |s| &mut s.hide_bubble_fullscreen),
+    ("Notify when long commands finish", |s| &mut s.notify_on_finish),
+    ("Copy on select", |s| &mut s.copy_on_select),
+    ("Ask before multi-line paste", |s| &mut s.warn_multiline_paste),
+    ("Snap the panel to screen edges", |s| &mut s.snap_edges),
+    ("Reopen tabs on start", |s| &mut s.restore_tabs),
+];
+
+/// A dropped file's path, written the way shell `kind` expects it.
+fn quote_path(kind: &str, p: &str) -> String {
+    let plain = |s: &str, extra: &str| s.chars().all(|c| c.is_ascii_alphanumeric() || "_-.:\\/".contains(c) || extra.contains(c));
+    let unix = |prefix: &str| {
+        let b = p.as_bytes();
+        if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
+            format!("{prefix}/{}{}", (b[0] as char).to_ascii_lowercase(), p[2..].replace('\\', "/"))
+        } else {
+            p.replace('\\', "/")
+        }
+    };
+    let sh = |u: String| if plain(&u, "") { u } else { format!("'{}'", u.replace('\'', "'\\''")) };
+    match kind {
+        "powershell" | "pwsh" => if plain(p, "") { p.into() } else { format!("'{}'", p.replace('\'', "''")) },
+        "git" | "msys2" => sh(unix("")),
+        "wsl" => sh(unix("/mnt")),
+        _ => if plain(p, "'") { p.into() } else { format!("\"{p}\"") },
+    }
+}
+
+/// Every query word appears in the label.
+fn menu_match(label: &str, q: &str) -> bool {
+    let l = label.to_lowercase();
+    q.split_whitespace().all(|w| l.contains(w))
 }
 
 enum Act {
     Hide,
-    ShellPicker(i32, i32),
-    ThemePicker(i32, i32),
     OpenJson,
     Save(Settings, bool),
     OpenUrl(String),
@@ -846,6 +1206,17 @@ struct Ui {
     flash: bool,
     /// Folders last written to tabs.json (to notice when a shell changes folder).
     saved_cwds: Vec<Option<String>>,
+    /// Whole terminal area of the active tab; `term_area` is its focused pane.
+    tab_area: R,
+    pane_rects: Vec<(u32, R)>,
+    dividers: Vec<Divider>,
+    div_drag: Option<usize>,
+    /// Dropdown that was open when the mouse went down (a second click on its box closes it).
+    pick_at_down: Option<Pick>,
+    /// Tooltip zones from the last paint, the zone under the mouse, and the shown tooltip.
+    tip_zones: Vec<(R, String)>,
+    tip_key: Option<String>,
+    tip: Option<(String, f32, f32)>,
     mouse_btn: Option<u8>,
     last_click: (Instant, f32, f32),
     canvas: Option<Canvas>,
@@ -885,6 +1256,14 @@ impl Default for Ui {
             closed: vec![],
             flash: false,
             saved_cwds: vec![],
+            tab_area: R::default(),
+            pane_rects: vec![],
+            dividers: vec![],
+            div_drag: None,
+            pick_at_down: None,
+            tip_zones: vec![],
+            tip_key: None,
+            tip: None,
             mouse_btn: None,
             last_click: (Instant::now(), -100.0, -100.0),
             canvas: None,
@@ -929,8 +1308,6 @@ fn exec(a: Act) {
     let h = hwnd();
     match a {
         Act::Hide => hide(),
-        Act::ShellPicker(x, y) => shell_picker(x, y),
-        Act::ThemePicker(x, y) => theme_picker(x, y),
         Act::OpenJson => {
             let p = store().settings_path();
             unsafe {
@@ -1171,6 +1548,7 @@ fn create_window() -> Option<HWND> {
         });
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE | SWP_FRAMECHANGED);
         apply_opacity(hwnd);
+        windows::Win32::UI::Shell::DragAcceptFiles(hwnd, true);
         Some(hwnd)
     }
 }
@@ -1208,65 +1586,6 @@ fn position(h: HWND, from_settings: bool) {
     let (x, y, w, ht) = placement(current);
     unsafe {
         let _ = SetWindowPos(h, Some(HWND_TOPMOST), x, y, w, ht, SWP_NOACTIVATE);
-    }
-}
-
-fn shell_picker(x: i32, y: i32) {
-    let Some(h) = hwnd() else { return };
-    let (profiles, current) = match run_ui(|u| {
-        let cur = match u.tabs.get(u.active) {
-            Some(Tab::Settings(f)) => f.profile.clone(),
-            _ => None,
-        };
-        (u.profiles().clone(), cur)
-    }) {
-        Some(v) => v,
-        None => return,
-    };
-    unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return };
-        let flag = |on: bool| if on { MF_STRING | MF_CHECKED } else { MF_STRING };
-        let _ = AppendMenuW(menu, flag(current.is_none()), 1, w!("First detected"));
-        for (i, p) in profiles.iter().enumerate() {
-            let _ = AppendMenuW(menu, flag(current.as_deref() == Some(&p.id)), 2 + i, &HSTRING::from(p.name.as_str()));
-        }
-        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, x, y, Some(0), h, None);
-        let _ = DestroyMenu(menu);
-        let pick = match cmd.0 {
-            0 => return,
-            1 => None,
-            n => profiles.get(n as usize - 2).map(|p| p.id.clone()),
-        };
-        // Apply right away: new tabs should use it without having to press Save.
-        store().update(|s| s.default_profile = pick.clone());
-        run_ui(|u| {
-            if let Some(Tab::Settings(f)) = u.tabs.get_mut(u.active) {
-                f.profile = pick;
-            }
-            u.toast("Default shell updated".to_string());
-        });
-    }
-}
-
-fn theme_picker(x: i32, y: i32) {
-    let Some(h) = hwnd() else { return };
-    let current = store().get().theme;
-    unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return };
-        for (i, (id, label)) in THEMES.iter().enumerate() {
-            let flag = if *id == current { MF_STRING | MF_CHECKED } else { MF_STRING };
-            let _ = AppendMenuW(menu, flag, 1 + i, &HSTRING::from(*label));
-        }
-        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, x, y, Some(0), h, None);
-        let _ = DestroyMenu(menu);
-        let Some((id, _)) = (cmd.0 as usize).checked_sub(1).and_then(|i| THEMES.get(i)) else { return };
-        store().update(|s| s.theme = id.to_string());
-        set_theme(id);
-        run_ui(|u| {
-            if let Some(Tab::Settings(f)) = u.tabs.get_mut(u.active) {
-                f.theme = id.to_string();
-            }
-        });
     }
 }
 
@@ -1348,6 +1667,9 @@ fn save_settings(next: Settings, autostart: bool) {
     }
     if old.bubble_visible != next.bubble_visible {
         crate::bubble::set_visible(next.bubble_visible);
+    }
+    if old.hide_bubble_fullscreen != next.hide_bubble_fullscreen {
+        crate::bubble::recheck_fullscreen();
     }
     let al = app().autolaunch();
     if al.is_enabled().unwrap_or(!autostart) != autostart {
@@ -1592,16 +1914,32 @@ impl Ui {
         let (w, h) = self.size;
         let x = self.snap(1.0 + 8.0);
         let y = self.snap(1.0 + BAR_H + 6.0);
-        self.term_area = R::new(x, y, (w - 1.0 - x).max(0.0), (h - 1.0 - 4.0 - y).max(0.0));
+        self.tab_area = R::new(x, y, (w - 1.0 - x).max(0.0), (h - 1.0 - 4.0 - y).max(0.0));
+        self.term_area = self.tab_area;
+        self.pane_rects.clear();
+        self.dividers.clear();
+        let scale = self.scale();
+        let snap = move |v: f32| (v * scale).round() / scale;
+        if let Some(Tab::Term(t)) = self.tabs.get(self.active) {
+            t.layout.layout(self.tab_area, &snap, &mut vec![], &mut self.pane_rects, &mut self.dividers);
+            if let Some(r) = self.pane_rects.iter().find(|p| p.0 == t.s.id) {
+                self.term_area = r.1;
+            }
+        }
     }
 
     fn grid_size(&mut self) -> (u16, u16) {
-        if self.term_area.w <= 0.0 {
+        if self.tab_area.w <= 0.0 {
             let s = store().get();
             self.size = (s.panel_width as f32, s.panel_height as f32);
             self.compute_term_area();
         }
         let area = self.term_area;
+        self.grid_for(area)
+    }
+
+    /// Rows and columns that fit in a pane rect.
+    fn grid_for(&mut self, area: R) -> (u16, u16) {
         let m = self.mono();
         let cols = ((area.w - SCROLLBAR_W) / m.cell_w).floor().max(10.0) as u16;
         let rows = (area.h / m.cell_h).floor().max(2.0) as u16;
@@ -1620,9 +1958,15 @@ impl Ui {
             self.toast("No shell profiles found");
             return None;
         };
+        let _ = s;
         let (rows, cols) = self.grid_size();
-        match sessions().create(&p, rows, cols, s.scrollback.min(100_000), cwd.as_deref(), s.shell_integration) {
-            Ok(sess) => Some(TermTab::new(sess)),
+        self.spawn_session(&p, rows, cols, cwd).map(TermTab::new)
+    }
+
+    fn spawn_session(&mut self, p: &Profile, rows: u16, cols: u16, cwd: Option<String>) -> Option<Arc<Session>> {
+        let s = store().get();
+        match sessions().create(p, rows, cols, s.scrollback.min(100_000), cwd.as_deref(), s.shell_integration) {
+            Ok(sess) => Some(sess),
             Err(e) => {
                 self.toast(e);
                 None
@@ -1631,10 +1975,258 @@ impl Ui {
     }
 
     fn spawn_saved(&mut self, st: &SavedTab) -> Option<TermTab> {
-        let mut t = self.spawn(Some(&st.profile_id), st.cwd.clone())?;
+        let mut t = match &st.layout {
+            Some(node) => {
+                let (mut panes, mut focus) = (vec![], None);
+                let layout = self.spawn_node(node, &mut panes, &mut focus)?;
+                let focus = focus.and_then(|id| panes.iter().position(|p: &Pane| p.s.id == id)).unwrap_or(0);
+                TermTab { panes, focus, layout, name: None, color: None, seen: 0, bell: false }
+            }
+            None => self.spawn(Some(&st.profile_id), st.cwd.clone())?,
+        };
         t.name = st.name.clone();
         t.color = st.color;
         Some(t)
+    }
+
+    /// Start the shells of a saved split layout. Panes that fail to start are left out.
+    fn spawn_node(&mut self, n: &SavedNode, panes: &mut Vec<Pane>, focus: &mut Option<u32>) -> Option<Node> {
+        match n {
+            SavedNode::Pane { profile_id, cwd, focused } => {
+                let s = store().get();
+                let p = profiles::find(&s, Some(profile_id))?;
+                let (rows, cols) = self.grid_size();
+                let sess = self.spawn_session(&p, rows, cols, cwd.clone())?;
+                if *focused {
+                    *focus = Some(sess.id);
+                }
+                let id = sess.id;
+                panes.push(Pane::new(sess));
+                Some(Node::Leaf(id))
+            }
+            SavedNode::Split { side, ratio, a, b } => {
+                let a = self.spawn_node(a, panes, focus);
+                let b = self.spawn_node(b, panes, focus);
+                match (a, b) {
+                    (Some(a), Some(b)) => {
+                        Some(Node::Split { side: *side, ratio: ratio.clamp(0.1, 0.9), a: Box::new(a), b: Box::new(b) })
+                    }
+                    (Some(n), None) | (None, Some(n)) => Some(n),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    /// Split the focused pane: `side` = new pane to the right, otherwise below; None picks
+    /// the longer direction. The new pane runs the same shell in the same folder.
+    fn split_pane(&mut self, side: Option<bool>) {
+        let r = self.term_area;
+        let Some(Tab::Term(t)) = self.tabs.get(self.active) else { return };
+        let (profile_id, cwd, cur) = (t.s.profile_id.clone(), t.s.cwd(), t.s.id);
+        let m = self.mono();
+        let side = side.unwrap_or(r.w / m.cell_w >= 2.2 * (r.h / m.cell_h));
+        let half = if side {
+            R::new(r.x, r.y, (r.w - PANE_GAP) / 2.0, r.h)
+        } else {
+            R::new(r.x, r.y, r.w, (r.h - PANE_GAP) / 2.0)
+        };
+        let (rows, cols) = self.grid_for(half);
+        let m = self.mono();
+        if (half.w - SCROLLBAR_W) / m.cell_w < MIN_PANE_COLS as f32 || half.h / m.cell_h < MIN_PANE_ROWS as f32 {
+            self.toast("Not enough room to split this pane");
+            return;
+        }
+        let s = store().get();
+        let Some(p) = profiles::find(&s, Some(&profile_id)) else { return };
+        let Some(sess) = self.spawn_session(&p, rows, cols, cwd) else { return };
+        let Some(Tab::Term(t)) = self.tabs.get_mut(self.active) else { return };
+        t.layout.split_leaf(cur, sess.id, side);
+        t.panes.push(Pane::new(sess));
+        t.focus = t.panes.len() - 1;
+        self.after_pane_change();
+    }
+
+    /// Focus moved or the layout changed: recompute rects, resize, drop pane-bound state.
+    fn after_pane_change(&mut self) {
+        self.find = None;
+        self.selecting = false;
+        self.blink_on = true;
+        self.compute_term_area();
+        self.resize_active();
+        self.save_tabs();
+    }
+
+    fn focus_pane(&mut self, k: usize) {
+        let Some(Tab::Term(t)) = self.tabs.get_mut(self.active) else { return };
+        if k < t.panes.len() && k != t.focus {
+            t.focus = k;
+            self.find = None;
+            self.selecting = false;
+            self.blink_on = true;
+            self.compute_term_area();
+        }
+    }
+
+    /// Alt+arrow: focus the neighbouring pane. False if there is none (key goes to the shell).
+    fn move_focus(&mut self, dx: i32, dy: i32) -> bool {
+        let Some(Tab::Term(t)) = self.tabs.get(self.active) else { return false };
+        if t.panes.len() < 2 {
+            return false;
+        }
+        let Some(&(_, cur)) = self.pane_rects.iter().find(|p| p.0 == t.s.id) else { return false };
+        let others: Vec<(u32, R)> = self.pane_rects.iter().copied().filter(|p| p.0 != t.s.id).collect();
+        match neighbor(&others, cur, dx, dy).and_then(|id| t.pane_index(id)) {
+            Some(k) => {
+                self.focus_pane(k);
+                true
+            }
+            None => true, // at the edge: still swallow the key
+        }
+    }
+
+    /// Copy the folder of tab `i`'s focused pane.
+    fn copy_path(&mut self, i: usize) {
+        let Some(h) = self.hwnd else { return };
+        match self.tabs.get(i) {
+            Some(Tab::Term(t)) => match t.s.cwd() {
+                Some(c) => {
+                    clipboard_set(h, &c);
+                    self.toast("Folder path copied");
+                }
+                None => self.toast("This shell hasn't reported its folder"),
+            },
+            _ => {}
+        }
+    }
+
+    /// Close every tab but `keep` (or only those to its right), asking once if any is busy.
+    fn close_tabs(&mut self, keep: usize, right_only: bool) {
+        let targets: Vec<usize> = (0..self.tabs.len()).filter(|&i| if right_only { i > keep } else { i != keep }).collect();
+        let mut ids = vec![];
+        let (mut settings, mut busy) = (false, false);
+        for &i in &targets {
+            match &self.tabs[i] {
+                Tab::Term(t) => {
+                    ids.push(t.panes[0].s.id);
+                    busy |= t.busy();
+                }
+                Tab::Settings(_) => settings = true,
+            }
+        }
+        if targets.is_empty() {
+            return;
+        }
+        if busy && store().get().confirm_close_busy {
+            self.confirm = Some(Confirm {
+                title: format!("Close {} tabs?", targets.len()),
+                body: "Some of these tabs are still running a program. Closing them will stop it.".into(),
+                yes: "Close tabs",
+                danger: true,
+                act: ConfirmAct::CloseTabs(ids, settings),
+            });
+            return;
+        }
+        self.close_tabs_now(&ids, settings);
+    }
+
+    fn close_tabs_now(&mut self, ids: &[u32], settings: bool) {
+        if settings {
+            if let Some(i) = self.tabs.iter().position(|t| matches!(t, Tab::Settings(_))) {
+                self.close_tab(i);
+            }
+        }
+        for &id in ids {
+            if let Some(i) = self.tab_of_session(id) {
+                self.close_tab(i);
+            }
+        }
+    }
+
+    /// Ctrl+Up/Down: scroll the previous/next prompt to the top. False (key goes to the
+    /// shell) without prompt marks, on the alternate screen or when the app wants the mouse.
+    fn jump_prompt(&mut self, back: bool) -> bool {
+        if self.mouse_mode().is_some() {
+            return false;
+        }
+        let Some(t) = self.term() else { return false };
+        let target = {
+            let term = t.s.term.lock();
+            let scr = term.parser.screen();
+            if scr.alternate_screen() {
+                return false;
+            }
+            let cb = term.parser.callbacks();
+            let (dropped, sb) = (cb.dropped, scr.scrollback_len());
+            let marks: Vec<u64> = cb.marks.iter().map(|m| m.0).filter(|&l| l >= dropped).collect();
+            if marks.is_empty() {
+                return false;
+            }
+            let top = dropped + (sb - t.scroll.min(sb)) as u64;
+            let idx = |l: u64| (l - dropped) as usize; // row in scrollback + screen
+            if back {
+                marks.iter().rev().find(|&&l| l < top).map(|&l| sb.saturating_sub(idx(l)))
+            } else {
+                Some(marks.iter().find(|&&l| l > top).map(|&l| sb.saturating_sub(idx(l))).unwrap_or(0))
+            }
+        };
+        if let Some(scroll) = target {
+            t.scroll = scroll;
+        }
+        true
+    }
+
+    /// Close the focused pane, asking first if it is running a program. The last pane
+    /// closes the tab.
+    fn request_close_pane(&mut self) {
+        let Some(Tab::Term(t)) = self.tabs.get(self.active) else {
+            self.request_close(self.active);
+            return;
+        };
+        if t.panes.len() < 2 {
+            self.request_close(self.active);
+            return;
+        }
+        if store().get().confirm_close_busy && t.s.busy() {
+            self.confirm = Some(Confirm {
+                title: "Close this pane?".into(),
+                body: format!("\"{}\" is still running a program. Closing the pane will stop it.", t.s.title()),
+                yes: "Close pane",
+                danger: true,
+                act: ConfirmAct::ClosePane(t.s.id),
+            });
+            return;
+        }
+        let id = t.s.id;
+        self.close_pane(id);
+    }
+
+    /// Close the pane running session `id` (in whichever tab holds it).
+    fn close_pane(&mut self, id: u32) {
+        let Some(i) = self.tab_of_session(id) else { return };
+        let Some(Tab::Term(t)) = self.tabs.get_mut(i) else { return };
+        if t.panes.len() < 2 {
+            self.close_tab(i);
+            return;
+        }
+        let mut order = vec![];
+        t.layout.leaves(&mut order);
+        let pos = order.iter().position(|&l| l == id).unwrap_or(0);
+        let focus_id = t.s.id;
+        sessions().close(id);
+        let layout = std::mem::replace(&mut t.layout, Node::Leaf(0));
+        t.layout = layout.without(id).unwrap_or(Node::Leaf(0));
+        if let Some(k) = t.pane_index(id) {
+            t.panes.remove(k);
+        }
+        // Focus the pane next to it in layout order, or keep the current focus.
+        let next = if focus_id == id { order.get(if pos > 0 { pos - 1 } else { 1 }).copied() } else { Some(focus_id) };
+        t.focus = next.and_then(|n| t.pane_index(n)).unwrap_or(0);
+        if i == self.active {
+            self.after_pane_change();
+        } else {
+            self.save_tabs();
+        }
     }
 
     fn insert_tab(&mut self, at: usize, t: TermTab) {
@@ -1652,6 +2244,7 @@ impl Ui {
             _ => None,
         }
     }
+
 
     fn new_terminal(&mut self, profile_id: Option<String>) {
         let cwd = if store().get().new_tab_inherit_cwd { self.active_cwd() } else { None };
@@ -1708,7 +2301,7 @@ impl Ui {
                 saved.tabs.push(t.saved());
             }
         }
-        self.saved_cwds = saved.tabs.iter().map(|t| t.cwd.clone()).collect();
+        self.saved_cwds = self.tabs.iter().filter_map(|t| if let Tab::Term(t) = t { Some(t.cwds()) } else { None }).flatten().collect();
         if let Ok(json) = serde_json::to_string_pretty(&saved) {
             let _ = crate::config::write_atomic(&tabs_path(), json.as_bytes());
         }
@@ -1717,7 +2310,7 @@ impl Ui {
     /// Save again when a shell reports a new folder.
     fn save_tabs_if_moved(&mut self) {
         let now: Vec<Option<String>> =
-            self.tabs.iter().filter_map(|t| if let Tab::Term(t) = t { Some(t.s.cwd()) } else { None }).collect();
+            self.tabs.iter().filter_map(|t| if let Tab::Term(t) = t { Some(t.cwds()) } else { None }).flatten().collect();
         if now != self.saved_cwds {
             self.save_tabs();
         }
@@ -1726,7 +2319,7 @@ impl Ui {
     /// Close a tab, asking first if its shell is still running a program.
     fn request_close(&mut self, i: usize) {
         if let Some(Tab::Term(t)) = self.tabs.get(i) {
-            if store().get().confirm_close_busy && t.s.busy() {
+            if store().get().confirm_close_busy && t.busy() {
                 self.confirm = Some(Confirm {
                     title: "Close this tab?".into(),
                     body: format!("\"{}\" is still running a program. Closing the tab will stop it.", t.title()),
@@ -1744,10 +2337,12 @@ impl Ui {
         let Some(c) = self.confirm.take() else { return };
         match c.act {
             ConfirmAct::CloseTab(id) => {
-                if let Some(i) = self.tabs.iter().position(|t| matches!(t, Tab::Term(t) if t.s.id == id)) {
+                if let Some(i) = self.tab_of_session(id) {
                     self.close_tab(i);
                 }
             }
+            ConfirmAct::ClosePane(id) => self.close_pane(id),
+            ConfirmAct::CloseTabs(ids, settings) => self.close_tabs_now(&ids, settings),
             ConfirmAct::Paste(text) => self.paste_term(text),
         }
     }
@@ -1898,6 +2493,59 @@ impl Ui {
         self.activate(self.tabs.len() - 1);
     }
 
+    /// Index of the tab running session `id`.
+    fn tab_of_session(&self, id: u32) -> Option<usize> {
+        self.tabs.iter().position(|t| matches!(t, Tab::Term(t) if t.pane_index(id).is_some()))
+    }
+
+    fn focus_session(&mut self, id: u32) {
+        if let Some(i) = self.tab_of_session(id) {
+            self.activate(i);
+            if let Some(Tab::Term(t)) = self.tabs.get(i) {
+                if let Some(k) = t.pane_index(id) {
+                    self.focus_pane(k);
+                }
+            }
+        }
+    }
+
+    /// Notify about a long command that finished where the user can't see it.
+    fn on_command_finished(&mut self, id: u32, f: crate::pty::Finished) {
+        let s = store().get();
+        if !s.notify_on_finish || f.millis < s.notify_after_seconds.max(1) * 1000 {
+            return;
+        }
+        let Some(i) = self.tab_of_session(id) else { return };
+        let panel_focused = VISIBLE.load(Ordering::SeqCst)
+            && hwnd().is_some_and(|h| unsafe { GetForegroundWindow() } == h);
+        if panel_focused && i == self.active {
+            return;
+        }
+        let failed = f.exit.is_some_and(|c| c != 0);
+        let title = match self.tabs.get_mut(i) {
+            Some(Tab::Term(t)) => {
+                if i != self.active || !VISIBLE.load(Ordering::SeqCst) {
+                    t.bell = true;
+                }
+                t.title()
+            }
+            _ => return,
+        };
+        if !VISIBLE.load(Ordering::SeqCst) {
+            crate::bubble::set_attention(if failed { 2 } else { 1 });
+        }
+        let head = match f.exit {
+            Some(0) => "Command finished".to_string(),
+            Some(c) => format!("Command failed (exit {c})"),
+            None => "Command finished".to_string(),
+        };
+        let what = if f.cmd.is_empty() { String::new() } else { format!("{}\n", ellipsize(&f.cmd, 120)) };
+        let body = format!("{what}{} in {title}", fmt_duration(f.millis));
+        LAST_NOTIFIED.store(id, Ordering::SeqCst);
+        use tauri_plugin_notification::NotificationExt;
+        let _ = app().notification().builder().title(head).body(body).show();
+    }
+
     fn activate(&mut self, i: usize) {
         if i < self.tabs.len() {
             if i != self.active {
@@ -1905,19 +2553,27 @@ impl Ui {
             }
             if let Tab::Term(t) = &mut self.tabs[i] {
                 t.bell = false;
-                t.seen = t.s.output.load(Ordering::Relaxed);
+                t.seen = t.output();
             }
             self.active = i;
             self.selecting = false;
             self.blink_on = true;
+            self.compute_term_area();
             self.resize_active();
         }
     }
 
+    /// Resize every pane of the active tab to its rect.
     fn resize_active(&mut self) {
-        let (rows, cols) = self.grid_size();
-        if let Some(Tab::Term(t)) = self.tabs.get(self.active) {
-            t.s.resize(rows, cols);
+        let _ = self.grid_size(); // makes sure the layout exists
+        let rects = self.pane_rects.clone();
+        for (id, r) in rects {
+            let (rows, cols) = self.grid_for(r);
+            if let Some(Tab::Term(t)) = self.tabs.get(self.active) {
+                if let Some(k) = t.pane_index(id) {
+                    t.panes[k].s.resize(rows, cols);
+                }
+            }
         }
     }
 
@@ -1932,7 +2588,9 @@ impl Ui {
             if self.closed.len() > 10 {
                 self.closed.remove(0);
             }
-            sessions().close(t.s.id);
+            for p in &t.panes {
+                sessions().close(p.s.id);
+            }
         }
         if i == self.active {
             self.find = None;
@@ -2036,20 +2694,107 @@ impl Ui {
         true
     }
 
-    fn menu_entries(&mut self) -> Vec<(String, &'static str, Option<&'static str>, Option<String>, Option<String>)> {
-        let default = store().get().default_profile;
-        let q = self.menu.as_ref().map(|m| m.query.value.trim().to_lowercase()).unwrap_or_default();
-        let mut v: Vec<_> = self
-            .profiles()
-            .iter()
-            .map(|p| {
-                let hint = (Some(&p.id) == default.as_ref()).then_some("default");
-                (p.name.clone(), kind_icon(&p.kind), hint, Some(p.id.clone()), p.icon.clone())
-            })
-            .collect();
-        v.push(("Settings".into(), kind_icon("settings"), None, None, None));
+    fn menu_entries(&mut self) -> Vec<MenuEntry> {
+        let s = store().get();
+        let (q, palette) = self.menu.as_ref().map(|m| (m.query.value.trim().to_lowercase(), m.palette)).unwrap_or_default();
+        let e = |label: String, glyph: &'static str, hint: Option<String>, action: MenuAction| MenuEntry { label, glyph, hint, exe: None, action };
+        let mut v: Vec<MenuEntry> = vec![];
+        let check = |on: bool| if on { "✓" } else { "" };
+        match self.menu.as_ref().and_then(|m| m.pick).map(|p| p.0) {
+            Some(Pick::Theme) => {
+                for (id, name) in THEMES {
+                    v.push(e(name.into(), check(s.theme == id), None, MenuAction::Theme(id)));
+                }
+                return v;
+            }
+            Some(Pick::Shell) => {
+                let cur = match self.tabs.get(self.active) {
+                    Some(Tab::Settings(f)) => f.profile.clone(),
+                    _ => s.default_profile.clone(),
+                };
+                v.push(e("First detected".into(), check(cur.is_none()), None, MenuAction::DefaultShell(None)));
+                for p in self.profiles().iter() {
+                    v.push(MenuEntry {
+                        label: p.name.clone(),
+                        glyph: check(cur.as_deref() == Some(&p.id)),
+                        hint: None,
+                        exe: None,
+                        action: MenuAction::DefaultShell(Some(p.id.clone())),
+                    });
+                }
+                return v;
+            }
+            None => {}
+        }
+        let is_term = matches!(self.tabs.get(self.active), Some(Tab::Term(_)));
+        if palette {
+            use PaletteCmd as P;
+            let mut cmd = |label: &str, hint: &str, c: P| {
+                v.push(e(label.into(), "›", (!hint.is_empty()).then(|| hint.to_string()), MenuAction::Run(c)));
+            };
+            cmd("New tab", "Ctrl+Shift+T", P::NewTab);
+            if is_term {
+                cmd("Split pane right", "Alt+Shift+=", P::SplitRight);
+                cmd("Split pane down", "Alt+Shift+-", P::SplitDown);
+                cmd("Split pane (auto)", "Alt+Shift+D", P::SplitAuto);
+                cmd("Close pane", "Ctrl+Shift+W", P::ClosePane);
+            }
+            cmd("Close tab", "", P::CloseTab);
+            if self.tabs.len() > 1 {
+                cmd("Close other tabs", "", P::CloseOthers);
+            }
+            if self.active + 1 < self.tabs.len() {
+                cmd("Close tabs to the right", "", P::CloseRight);
+            }
+            if is_term {
+                cmd("Copy folder path", "", P::CopyPath);
+            }
+            cmd("Reopen closed tab", "Ctrl+Shift+Z", P::Reopen);
+            if is_term {
+                cmd("Duplicate tab", "", P::Duplicate);
+                cmd("Rename tab", "", P::Rename);
+                cmd("Jump to previous prompt", "Ctrl+Up", P::PrevPrompt);
+                cmd("Jump to next prompt", "Ctrl+Down", P::NextPrompt);
+                cmd("Find", "Ctrl+Shift+F", P::Find);
+                cmd("Clear scrollback", "Ctrl+Shift+K", P::ClearScrollback);
+                cmd("Paste", "Ctrl+V", P::Paste);
+            }
+            cmd("Zoom in", "Ctrl+=", P::ZoomIn);
+            cmd("Zoom out", "Ctrl+-", P::ZoomOut);
+            cmd("Reset zoom", "Ctrl+0", P::ZoomReset);
+            cmd("Hide panel", "", P::Hide);
+            cmd("Check for updates", "", P::Updates);
+            cmd("Open settings file (JSON)", "", P::OpenJson);
+            v.push(e("Settings".into(), kind_icon("settings"), None, MenuAction::Settings));
+            for (i, t) in self.tabs.iter().enumerate() {
+                let title = match t {
+                    Tab::Term(t) => t.title(),
+                    Tab::Settings(_) => "Settings".into(),
+                };
+                let hint = (i < 9).then(|| format!("Ctrl+{}", i + 1));
+                v.push(e(format!("Switch to tab: {title}"), "⇥", hint, MenuAction::Switch(i)));
+            }
+            for (id, name) in THEMES {
+                let hint = (s.theme == id).then(|| "current".to_string());
+                v.push(e(format!("Theme: {name}"), "◐", hint, MenuAction::Theme(id)));
+            }
+            for (k, (label, get)) in TOGGLES.iter().enumerate() {
+                let mut c = s.clone();
+                let on = *get(&mut c);
+                v.push(e(format!("Toggle: {label}"), "◧", Some(if on { "on" } else { "off" }.into()), MenuAction::Toggle(k)));
+            }
+        }
+        let default = s.default_profile.clone();
+        for p in self.profiles().iter() {
+            let hint = (Some(&p.id) == default.as_ref()).then(|| "default".to_string());
+            let label = if palette { format!("New tab: {}", p.name) } else { p.name.clone() };
+            v.push(MenuEntry { label, glyph: kind_icon(&p.kind), hint, exe: p.icon.clone(), action: MenuAction::NewTab(p.id.clone()) });
+        }
+        if !palette {
+            v.push(e("Settings".into(), kind_icon("settings"), None, MenuAction::Settings));
+        }
         if !q.is_empty() {
-            v.retain(|e| e.0.to_lowercase().contains(&q));
+            v.retain(|e| menu_match(&e.label, &q));
         }
         v
     }
@@ -2057,19 +2802,119 @@ impl Ui {
     fn run_menu(&mut self, i: usize) {
         let entries = self.menu_entries();
         self.menu = None;
-        if let Some(e) = entries.into_iter().nth(i) {
-            match e.3 {
-                Some(id) => self.new_terminal(Some(id)),
-                None => self.open_settings(),
+        let Some(e) = entries.into_iter().nth(i) else { return };
+        use PaletteCmd as P;
+        match e.action {
+            MenuAction::NewTab(id) => self.new_terminal(Some(id)),
+            MenuAction::Settings => self.open_settings(),
+            MenuAction::Switch(i) => self.activate(i),
+            MenuAction::Theme(id) => {
+                // Like the settings form: applied at once, without rebuilding the form.
+                store().update(|s| s.theme = id.to_string());
+                set_theme(id);
+                for t in self.tabs.iter_mut() {
+                    if let Tab::Settings(f) = t {
+                        f.theme = id.to_string();
+                    }
+                }
+                self.acts.push(Act::Redraw);
             }
+            MenuAction::DefaultShell(pick) => {
+                store().update(|s| s.default_profile = pick.clone());
+                for t in self.tabs.iter_mut() {
+                    if let Tab::Settings(f) = t {
+                        f.profile = pick.clone();
+                    }
+                }
+                self.toast("Default shell updated");
+            }
+            MenuAction::Toggle(k) => {
+                let (label, get) = TOGGLES[k];
+                let mut on = false;
+                self.set_setting(|s| {
+                    let v = get(s);
+                    *v = !*v;
+                    on = *v;
+                });
+                self.toast(format!("{label}: {}", if on { "on" } else { "off" }));
+            }
+            MenuAction::Run(c) => match c {
+                P::NewTab => self.new_terminal(None),
+                P::ClosePane => self.request_close_pane(),
+                P::CloseTab => self.request_close(self.active),
+                P::CloseOthers => self.close_tabs(self.active, false),
+                P::CloseRight => self.close_tabs(self.active, true),
+                P::CopyPath => self.copy_path(self.active),
+                P::Reopen => self.reopen_closed(),
+                P::Duplicate => self.duplicate_tab(self.active),
+                P::Rename => self.start_rename(self.active),
+                P::SplitRight => self.split_pane(Some(true)),
+                P::SplitDown => self.split_pane(Some(false)),
+                P::SplitAuto => self.split_pane(None),
+                P::PrevPrompt | P::NextPrompt => {
+                    if !self.jump_prompt(matches!(c, P::PrevPrompt)) {
+                        self.toast("No prompts to jump to (needs folder tracking)");
+                    }
+                }
+                P::Find => self.open_find(),
+                P::ClearScrollback => self.clear_scrollback(),
+                P::Paste => self.paste(),
+                P::ZoomIn => self.zoom(1),
+                P::ZoomOut => self.zoom(-1),
+                P::ZoomReset => self.zoom(0),
+                P::Hide => self.acts.push(Act::Hide),
+                P::Updates => post(Cmd::Updates),
+                P::OpenJson => self.acts.push(Act::OpenJson),
+            },
         }
     }
 
+    /// Change a setting from the palette and apply it like the settings form does.
+    fn set_setting(&mut self, f: impl FnOnce(&mut Settings)) {
+        use tauri_plugin_autostart::ManagerExt;
+        let mut s = store().get();
+        f(&mut s);
+        if let Some(i) = self.tabs.iter().position(|t| matches!(t, Tab::Settings(_))) {
+            self.tabs[i] = Tab::Settings(Form::new(&s));
+        }
+        let autostart = app().autolaunch().is_enabled().unwrap_or(false);
+        self.profiles = None;
+        self.acts.push(Act::Save(s, autostart));
+    }
+
     fn toggle_menu(&mut self) {
-        if self.menu.is_some() {
+        self.open_menu(false);
+    }
+
+    /// Open the launcher (`palette` false) or the command palette; the same kind again closes it.
+    fn open_menu(&mut self, palette: bool) {
+        if self.menu.as_ref().is_some_and(|m| m.palette == palette) {
             self.menu = None;
         } else {
-            self.menu = Some(Menu { query: Field::default(), sel: 0 });
+            self.ctx = None;
+            self.menu = Some(Menu { query: Field::default(), sel: 0, top: 0, palette, pick: None });
+            self.blink_on = true;
+        }
+    }
+
+    /// Open a settings dropdown under `anchor` (the same one again closes it).
+    fn open_pick(&mut self, pick: Pick, anchor: R, was_open: Option<Pick>) {
+        if was_open == Some(pick) {
+            self.menu = None;
+            return;
+        }
+        self.menu = Some(Menu { query: Field::default(), sel: 0, top: 0, palette: false, pick: Some((pick, anchor)) });
+        let n = self.menu_entries().iter().position(|e| e.glyph == "✓").unwrap_or(0);
+        if let Some(m) = &mut self.menu {
+            m.sel = n;
+        }
+    }
+
+    /// Move the menu selection by `d` entries (clamped).
+    fn menu_move(&mut self, d: i32) {
+        let n = self.menu_entries().len();
+        if let Some(m) = &mut self.menu {
+            m.sel = (m.sel as i64 + d as i64).clamp(0, n.saturating_sub(1) as i64) as usize;
         }
     }
 
@@ -2097,6 +2942,9 @@ impl Ui {
         s.confirm_close_busy = f.checks[CHK_CONFIRM_BUSY];
         s.shell_integration = f.checks[CHK_INTEGRATION];
         s.snap_edges = f.checks[CHK_SNAP];
+        s.notify_after_seconds = num(6).unwrap_or(s.notify_after_seconds).min(86400);
+        s.notify_on_finish = f.checks[CHK_NOTIFY];
+        s.hide_bubble_fullscreen = f.checks[CHK_HIDE_FULLSCREEN];
         s.theme = f.theme.clone();
         s.custom_profiles = (0..f.n_profiles())
             .filter_map(|k| {
@@ -2168,6 +3016,7 @@ impl Ui {
         }
         let Some(cv) = self.canvas.take() else { return };
         self.hits.clear();
+        self.tip_zones.clear();
         cv.begin(C::rgb(th().bg));
         self.paint_bar(&cv);
         match self.tabs.get(self.active).map(|t| matches!(t, Tab::Term(_))) {
@@ -2186,6 +3035,7 @@ impl Ui {
         self.paint_menu(&cv);
         self.paint_ctx(&cv);
         self.paint_toast(&cv);
+        self.paint_tip(&cv);
         self.paint_confirm(&cv);
         // #app border
         cv.stroke_round(R::new(0.0, 0.0, size.0, size.1), 0.0, C::rgb(th().border), 1.0);
@@ -2202,12 +3052,13 @@ impl Ui {
         let mut flash = false;
         for (i, t) in self.tabs.iter_mut().enumerate() {
             let Tab::Term(t) = t else { continue };
-            let out = t.s.output.load(Ordering::Relaxed);
+            let out = t.output();
             let looking = i == self.active && visible;
-            if looking || t.s.created.elapsed().as_millis() < 4000 {
+            if looking || t.panes.iter().any(|p| p.s.created.elapsed().as_millis() < 4000) {
                 t.seen = out;
             }
-            if t.s.take_bell() {
+            let rang = t.panes.iter().fold(false, |acc, p| p.s.take_bell() | acc);
+            if rang {
                 if looking {
                     flash = true;
                 } else {
@@ -2293,7 +3144,7 @@ impl Ui {
                 if !active {
                     let dot = if t.bell {
                         Some(0xe3b341)
-                    } else if t.s.output.load(Ordering::Relaxed) > t.seen {
+                    } else if t.output() > t.seen {
                         Some(th().accent)
                     } else {
                         None
@@ -2331,6 +3182,9 @@ impl Ui {
                 cv.fill(R::new(tr.x, cv.snap(r.y + 14.5), lw, 1.0), C(fg, 0.6));
             } else {
                 cv.text(title, &ui13, tr, C::rgb(fg));
+            }
+            if gfx::measure(title, &ui13) > tr.w + 0.5 {
+                self.tip_zones.push((slot, title.clone()));
             }
             if active || hover {
                 let ch = self.hover == Hit::TabClose(i);
@@ -2371,25 +3225,63 @@ impl Ui {
 
     fn paint_term(&mut self, cv: &Canvas) {
         self.find_refresh();
+        let rects = self.pane_rects.clone();
+        let Some(Tab::Term(t)) = self.tabs.get(self.active) else { return };
+        let focus_id = t.s.id;
+        let multi = t.panes.len() > 1;
+        for (id, r) in &rects {
+            let Some(Tab::Term(t)) = self.tabs.get(self.active) else { return };
+            if let Some(k) = t.pane_index(*id) {
+                self.paint_pane(cv, k, *r, *id == focus_id);
+            }
+        }
+        if multi {
+            for (k, d) in self.dividers.iter().enumerate() {
+                let hot = self.div_drag == Some(k) || self.hover == Hit::Divider(k);
+                let col = if hot { C::rgb(th().accent) } else { C::rgb(th().border) };
+                let line = if d.side {
+                    R::new(cv.snap(d.r.x + d.r.w / 2.0 - 0.5), d.r.y, cv.snap(1.0).max(1.0 / cv.scale), d.r.h)
+                } else {
+                    R::new(d.r.x, cv.snap(d.r.y + d.r.h / 2.0 - 0.5), d.r.w, cv.snap(1.0).max(1.0 / cv.scale))
+                };
+                cv.fill(line, col);
+            }
+            for k in 0..self.dividers.len() {
+                let r = self.dividers[k].r;
+                self.hits.push((Hit::Divider(k), r));
+            }
+            // Focused pane: a thin accent mark along its top edge.
+            let a = self.term_area;
+            cv.fill(R::new(a.x, a.y - 4.0, a.w - SCROLLBAR_W, 2.0), C(th().accent, 0.8));
+        }
+        self.paint_find(cv);
+    }
+
+    /// Paint pane `k` of the active tab into `area`.
+    fn paint_pane(&mut self, cv: &Canvas, k: usize, area: R, is_focus: bool) {
         let find_hl: Vec<(i64, u16, u16, bool)> = match &self.find {
-            Some(f) => f.matches.iter().enumerate().map(|(k, m)| (m.0, m.1, m.2, Some(k) == f.cur)).collect(),
-            None => vec![],
+            Some(f) if is_focus => f.matches.iter().enumerate().map(|(k, m)| (m.0, m.1, m.2, Some(k) == f.cur)).collect(),
+            _ => vec![],
         };
-        let area = self.term_area;
-        let focused = self.focused;
+        let focused = self.focused && is_focus;
+        let show_unfocused_cursor = is_focus;
         let blink_on = self.blink_on;
-        let hover_term = matches!(self.hover, Hit::Term | Hit::Scrollbar) || self.sb_drag.is_some();
+        let hover_term = is_focus && (matches!(self.hover, Hit::Term | Hit::Scrollbar) || self.sb_drag.is_some());
         self.mono();
         let mono = self.mono.take().unwrap();
-        let Some(Tab::Term(tab)) = self.tabs.get_mut(self.active) else {
+        let Some(Tab::Term(tt)) = self.tabs.get_mut(self.active) else {
             self.mono = Some(mono);
             return;
         };
+        let tab = &mut tt.panes[k];
         let (cw, ch) = (mono.cell_w, mono.cell_h);
+        let mut zones: Vec<(R, String)> = vec![];
         let mut term = tab.s.term.lock();
         let dropped = term.parser.callbacks().dropped;
+        let marks: Vec<(u64, Option<i32>, Option<u64>)> = term.parser.callbacks().marks.iter().copied().filter(|m| m.0 >= dropped).collect();
         let scr = term.parser.screen_mut();
         let sb_len = scr.scrollback_len();
+        let alt_screen = scr.alternate_screen();
         let total = dropped + sb_len as u64;
         if tab.scroll > 0 {
             tab.scroll += total.saturating_sub(tab.last_total) as usize;
@@ -2519,7 +3411,7 @@ impl Ui {
             }
         }
         // Non-block / unfocused cursor.
-        if show_cursor && crow < rows && ccol < cols {
+        if show_cursor && (focused || show_unfocused_cursor) && crow < rows && ccol < cols {
             let x = area.x + ccol as f32 * cw;
             let y = area.y + crow as f32 * ch;
             let cc = C::rgb(th().text);
@@ -2532,6 +3424,30 @@ impl Ui {
             }
         }
         cv.unclip();
+        // Prompt marks in the left gutter (red: the command failed).
+        if !alt_screen && !marks.is_empty() {
+            let top = abs_line(dropped, sb_len, tab.scroll, 0);
+            for &(line, exit, millis) in &marks {
+                let r = line as i64 - top;
+                if r < 0 || r >= rows as i64 {
+                    continue;
+                }
+                let col = match exit {
+                    Some(c) if c != 0 => C::rgb(0xf85149),
+                    _ => C(th().muted, 0.55),
+                };
+                let y = area.y + r as f32 * ch;
+                cv.round(R::new(area.x - 4.0, y + 3.0, 2.0, (ch - 6.0).max(3.0)), 1.0, col);
+                let took = millis.map(|ms| if ms < 1000 { format!("took {ms} ms") } else { format!("took {}", fmt_duration(ms)) });
+                let text = match (exit, took) {
+                    (Some(c), Some(t)) => format!("{t}  ·  exit {c}"),
+                    (None, Some(t)) => t,
+                    (Some(c), None) => format!("exit {c}"),
+                    (None, None) => continue,
+                };
+                zones.push((R::new(area.x - 8.0, y, 8.0, ch), text));
+            }
+        }
         // Scrollbar thumb (overlay, only while hovering or scrolled back).
         let track = R::new(area.right() - SCROLLBAR_W, area.y, SCROLLBAR_W, rows as f32 * ch);
         if sb_len > 0 && (hover_term || tab.scroll > 0) {
@@ -2542,14 +3458,21 @@ impl Ui {
         scr.set_scrollback(0);
         drop(term);
         self.mono = Some(mono);
-        self.hits.push((Hit::Term, R::new(area.x - 8.0, area.y - 6.0, area.w + 8.0, area.h + 10.0)));
+        self.tip_zones.extend(zones);
+        if !is_focus {
+            self.hits.push((Hit::Pane(k), area));
+            return;
+        }
+        let pad = if self.pane_rects.len() > 1 { R::new(area.x - 2.0, area.y - 2.0, area.w + 4.0, area.h + 4.0) } else {
+            R::new(area.x - 8.0, area.y - 6.0, area.w + 8.0, area.h + 10.0)
+        };
+        self.hits.push((Hit::Term, pad));
         if sb_len > 0 {
             self.hits.push((Hit::Scrollbar, track));
         }
         if self.flash {
             cv.fill(area, C(th().text, 0.07));
         }
-        self.paint_find(cv);
     }
 
     fn paint_find(&mut self, cv: &Canvas) {
@@ -2722,6 +3645,7 @@ impl Ui {
         select(cv, &mut hits, &mut y, "Default shell", &shell, Hit::Select);
         check(cv, &mut hits, &mut y, f, CHK_BUBBLE, "Show the floating bubble");
         check(cv, &mut hits, &mut y, f, CHK_AUTOSTART, "Launch Caret when Windows starts");
+        check(cv, &mut hits, &mut y, f, CHK_HIDE_FULLSCREEN, "Hide the bubble while a fullscreen app is in front");
         y += 8.0;
 
         section(cv, &mut y, "Appearance");
@@ -2737,6 +3661,8 @@ impl Ui {
         check(cv, &mut hits, &mut y, f, CHK_COPY_SELECT, "Copy text as soon as it is selected");
         check(cv, &mut hits, &mut y, f, CHK_WARN_PASTE, "Ask before pasting more than one line");
         check(cv, &mut hits, &mut y, f, CHK_CONFIRM_BUSY, "Ask before closing a tab that is running a program");
+        check(cv, &mut hits, &mut y, f, CHK_NOTIFY, "Notify me when a long command finishes out of sight (needs folder tracking)");
+        field(cv, &mut hits, &mut y, f, 6, cw);
         y += 8.0;
 
         section(cv, &mut y, "Tabs and folders");
@@ -2885,15 +3811,20 @@ impl Ui {
             self.ctx = None;
             return;
         };
-        let (is_term, cur_color) = match tab {
-            Tab::Term(t) => (true, t.color),
-            _ => (false, None),
+        let (is_term, cur_color, has_cwd) = match tab {
+            Tab::Term(t) => (true, t.color, t.s.cwd().is_some()),
+            _ => (false, None, false),
         };
+        let n_tabs = self.tabs.len();
         let (w, h) = self.size;
         const ITEM: f32 = 30.0;
         const SW: f32 = 22.0; // swatch cell
         let mw = 8.0 * 2.0 + SW * TAB_COLORS.len() as f32;
-        let mh = if is_term { 6.0 + ITEM * 2.0 + 9.0 + 18.0 + SW + 9.0 + ITEM * 2.0 + 6.0 } else { 6.0 + ITEM * 2.0 + 6.0 };
+        let others = n_tabs > 1;
+        let right = ctx.tab + 1 < n_tabs;
+        let tail = 2.0 + others as u8 as f32 + right as u8 as f32;
+        let top = 2.0 + has_cwd as u8 as f32;
+        let mh = if is_term { 6.0 + ITEM * top + 9.0 + 18.0 + SW + 9.0 + ITEM * tail + 6.0 } else { 6.0 + ITEM * tail + 6.0 };
         let x = cv.snap(ctx.x.min(w - mw - 4.0).max(4.0));
         let y = cv.snap(ctx.y.min(h - mh - 4.0).max(4.0));
         let r = R::new(x, y, mw, mh);
@@ -2923,6 +3854,9 @@ impl Ui {
         if is_term {
             item(cv, &mut hits, &mut cy, CTX_RENAME, "Rename", "Double-click");
             item(cv, &mut hits, &mut cy, CTX_DUPLICATE, "Duplicate", "");
+            if has_cwd {
+                item(cv, &mut hits, &mut cy, CTX_COPY_PATH, "Copy folder path", "");
+            }
             cv.fill(R::new(r.x + 10.0, cy + 4.0, r.w - 20.0, 1.0), C::rgb(th().border));
             cy += 9.0;
             cv.text("Color", &gfx::ui(11.0), R::new(r.x + 16.0, cy, r.w - 32.0, 18.0), C::rgb(th().muted));
@@ -2950,6 +3884,12 @@ impl Ui {
         }
         item(cv, &mut hits, &mut cy, CTX_REOPEN, "Reopen closed tab", "Ctrl+Shift+Z");
         item(cv, &mut hits, &mut cy, CTX_CLOSE, "Close tab", "Ctrl+Shift+W");
+        if others {
+            item(cv, &mut hits, &mut cy, CTX_CLOSE_OTHERS, "Close other tabs", "");
+        }
+        if right {
+            item(cv, &mut hits, &mut cy, CTX_CLOSE_RIGHT, "Close tabs to the right", "");
+        }
         self.hits.extend(hits);
     }
 
@@ -2965,11 +3905,38 @@ impl Ui {
         let hover = self.hover;
         let Some(menu) = &mut self.menu else { return };
         menu.sel = menu.sel.min(entries.len().saturating_sub(1));
-        let mw = 320.0f32.min(w - 24.0);
-        let sep = !has_query && entries.len() > n_profiles && n_profiles > 0;
-        let items_h = if entries.is_empty() { 38.0 } else { entries.len() as f32 * 32.0 + if sep { 13.0 } else { 0.0 } };
-        let mh = (8.0 + 34.0 + 6.0 + items_h + 8.0).min(h - 56.0);
-        let r = R::new(cv.snap((w - mw) / 2.0), 40.0, mw, mh);
+        let palette = menu.palette;
+        let pick = menu.pick;
+        let mw = match pick {
+            Some((_, a)) => a.w.max(200.0),
+            None if palette => 460.0f32,
+            None => 320.0f32,
+        }
+        .min(w - 24.0);
+        let sep = pick.is_none() && !palette && !has_query && entries.len() > n_profiles && n_profiles > 0;
+        let header = if pick.is_some() { 0.0 } else { 34.0 + 6.0 };
+        // Where the list may extend to: below the anchor for a dropdown.
+        let (top_y, limit) = match pick {
+            Some((_, a)) => (a.bottom() + 4.0, h - 8.0),
+            None => (40.0, h - 16.0),
+        };
+        // Rows that fit; the list scrolls to keep the selection visible.
+        let max_rows = (((limit - top_y - 8.0 - header - 8.0 - if sep { 13.0 } else { 0.0 }) / 32.0).floor() as usize).max(1);
+        let rows = entries.len().min(max_rows);
+        if menu.sel < menu.top {
+            menu.top = menu.sel;
+        } else if menu.sel >= menu.top + rows {
+            menu.top = menu.sel + 1 - rows;
+        }
+        menu.top = menu.top.min(entries.len().saturating_sub(rows));
+        let top = menu.top;
+        let items_h = if entries.is_empty() { 38.0 } else { rows as f32 * 32.0 + if sep { 13.0 } else { 0.0 } };
+        let mh = (8.0 + header + items_h + 8.0).min(limit - top_y);
+        let x = match pick {
+            Some((_, a)) => a.x.min(w - mw - 8.0).max(8.0),
+            None => (w - mw) / 2.0,
+        };
+        let r = R::new(cv.snap(x), top_y, mw, mh);
         // soft shadow (0 12px 32px #000a)
         for i in 0..8 {
             let s = 4.0 * (i + 1) as f32;
@@ -2978,28 +3945,33 @@ impl Ui {
         cv.round(r, 10.0, C::rgb(th().surface));
         cv.stroke_round(r, 10.0, C::rgb(th().border), 1.0);
         let ui13 = gfx::ui(13.0);
-        let sr = R::new(r.x + 8.0, r.y + 8.0, r.w - 16.0, 34.0);
-        cv.round(sr, 6.0, C::rgb(th().bg));
-        cv.stroke_round(sr, 6.0, C::rgb(th().accent), 1.0);
-        let tr = R::new(sr.x + 10.0, sr.y, sr.w - 20.0, sr.h);
-        if menu.query.value.is_empty() {
-            cv.text("Search shells…", &ui13, tr, C::rgb(th().muted));
-        } else {
-            menu.query.paint_sel(cv, &ui13, tr.x, sr.y + 8.0, 18.0);
-            cv.text(&menu.query.value, &ui13, tr, C::rgb(th().text));
+        let mut hits = vec![(Hit::MenuBox, r)];
+        let mut y = r.y + 8.0;
+        if pick.is_none() {
+            let sr = R::new(r.x + 8.0, r.y + 8.0, r.w - 16.0, 34.0);
+            cv.round(sr, 6.0, C::rgb(th().bg));
+            cv.stroke_round(sr, 6.0, C::rgb(th().accent), 1.0);
+            let tr = R::new(sr.x + 10.0, sr.y, sr.w - 20.0, sr.h);
+            if menu.query.value.is_empty() {
+                let ph = if palette { "Type a command, shell, tab or setting…" } else { "Search shells…" };
+                cv.text(ph, &ui13, tr, C::rgb(th().muted));
+            } else {
+                menu.query.paint_sel(cv, &ui13, tr.x, sr.y + 8.0, 18.0);
+                cv.text(&menu.query.value, &ui13, tr, C::rgb(th().text));
+            }
+            if blink_on {
+                let cx = tr.x + gfx::caret_x(&menu.query.value, &ui13, menu.query.caret16());
+                cv.fill(R::new(cv.snap(cx), sr.y + 9.0, 1.0, 16.0), C::rgb(th().text));
+            }
+            hits.push((Hit::MenuQuery, sr));
+            y = sr.bottom() + 6.0;
         }
-        if blink_on {
-            let cx = tr.x + gfx::caret_x(&menu.query.value, &ui13, menu.query.caret16());
-            cv.fill(R::new(cv.snap(cx), sr.y + 9.0, 1.0, 16.0), C::rgb(th().text));
-        }
-        let mut hits = vec![(Hit::MenuBox, r), (Hit::MenuQuery, sr)];
-        let mut y = sr.bottom() + 6.0;
         cv.clip(R::new(r.x, y, r.w, r.bottom() - 8.0 - y));
         if entries.is_empty() {
             cv.text("No matches", &ui13, R::new(r.x + 18.0, y, r.w - 36.0, 38.0), C::rgb(th().muted));
         }
         let icon_fmt = gfx::format("Segoe UI Symbol", 13.0, false, Align::Center);
-        for (i, (label, icon, hint, _, exe)) in entries.iter().enumerate() {
+        for (i, MenuEntry { label, glyph: icon, hint, exe, .. }) in entries.iter().enumerate().skip(top).take(rows) {
             if sep && i == n_profiles {
                 cv.fill(R::new(r.x + 12.0, y + 6.0, r.w - 24.0, 1.0), C::rgb(th().border));
                 y += 13.0;
@@ -3021,6 +3993,25 @@ impl Ui {
         }
         cv.unclip();
         self.hits.extend(hits);
+    }
+
+    /// Tooltip (cut-off tab title, or a prompt mark's run time and exit code).
+    fn paint_tip(&self, cv: &Canvas) {
+        let Some((text, mx, my)) = &self.tip else { return };
+        if self.menu.is_some() || self.ctx.is_some() || self.confirm.is_some() {
+            return;
+        }
+        let (w, h) = self.size;
+        let f = gfx::ui(12.0);
+        let tw = gfx::measure(text, &f).min(w * 0.7);
+        let (bw, bh) = (tw + 16.0, 26.0);
+        let x = (mx + 12.0).min(w - bw - 6.0).max(6.0);
+        let y = if my + 20.0 + bh > h - 6.0 { my - bh - 8.0 } else { my + 20.0 };
+        let r = R::new(cv.snap(x), cv.snap(y), bw, bh);
+        cv.round(R::new(r.x, r.y + 2.0, r.w, r.h), 6.0, C(0, 0.25));
+        cv.round(r, 6.0, C::rgb(th().surface2));
+        cv.stroke_round(r, 6.0, C::rgb(th().border), 1.0);
+        cv.text(text, &f, R::new(r.x + 8.0, r.y, tw, r.h), C::rgb(th().text));
     }
 
     fn paint_toast(&self, cv: &Canvas) {
@@ -3212,7 +4203,22 @@ impl Ui {
         if self.confirm.is_some() {
             return;
         }
-        let hit = self.hit_at(x, y);
+        let mut hit = self.hit_at(x, y);
+        self.pick_at_down = self.menu.as_ref().and_then(|m| m.pick).map(|p| p.0);
+        self.tip = None;
+        // A click in another pane focuses it first, then acts on it as usual.
+        if let Hit::Pane(k) = hit {
+            if self.menu.is_none() && self.ctx.is_none() {
+                self.focus_pane(k);
+                let a = self.term_area;
+                hit = if x >= a.right() - SCROLLBAR_W { Hit::Scrollbar } else { Hit::Term };
+            }
+        }
+        if let (0, Hit::Divider(k)) = (button, hit) {
+            self.div_drag = Some(k);
+            self.acts.push(Act::Capture(true));
+            return;
+        }
         if let Some(f) = &mut self.find {
             f.focused = matches!(hit, Hit::FindQuery | Hit::FindBox | Hit::FindPrev | Hit::FindNext | Hit::FindClose);
         }
@@ -3302,6 +4308,11 @@ impl Ui {
     }
 
     fn on_mouse_up(&mut self, button: u8, x: f32, y: f32) {
+        if button == 0 && self.div_drag.take().is_some() {
+            self.acts.push(Act::Capture(false));
+            self.save_tabs();
+            return;
+        }
         if button == 0 && self.field_drag.take().is_some() {
             self.acts.push(Act::Capture(false));
             return;
@@ -3359,6 +4370,9 @@ impl Ui {
                         }
                         CTX_DUPLICATE => self.duplicate_tab(ctx.tab),
                         CTX_REOPEN => self.reopen_closed(),
+                        CTX_COPY_PATH => self.copy_path(ctx.tab),
+                        CTX_CLOSE_OTHERS => self.close_tabs(ctx.tab, false),
+                        CTX_CLOSE_RIGHT => self.close_tabs(ctx.tab, true),
                         _ => self.request_close(ctx.tab),
                     }
                 }
@@ -3389,14 +4403,7 @@ impl Ui {
             (0, Hit::MenuItem(i)) => self.run_menu(i),
             (0, Hit::Select) => {
                 let r = self.hits.iter().find(|(h, _)| *h == Hit::Select).map(|(_, r)| *r).unwrap_or_default();
-                if let Some(h) = self.hwnd {
-                    let s = self.scale();
-                    let mut pt = POINT { x: (r.x * s) as i32, y: (r.bottom() * s) as i32 + 2 };
-                    unsafe {
-                        let _ = ClientToScreen(h, &mut pt);
-                    }
-                    self.acts.push(Act::ShellPicker(pt.x, pt.y));
-                }
+                self.open_pick(Pick::Shell, r, self.pick_at_down);
             }
             (0, Hit::Check(i)) => {
                 if let Some(Tab::Settings(f)) = self.tabs.get_mut(self.active) {
@@ -3408,14 +4415,7 @@ impl Ui {
             }
             (0, Hit::ThemeSelect) => {
                 let r = self.hits.iter().find(|(h, _)| *h == Hit::ThemeSelect).map(|(_, r)| *r).unwrap_or_default();
-                if let Some(h) = self.hwnd {
-                    let s = self.scale();
-                    let mut pt = POINT { x: (r.x * s) as i32, y: (r.bottom() * s) as i32 + 2 };
-                    unsafe {
-                        let _ = ClientToScreen(h, &mut pt);
-                    }
-                    self.acts.push(Act::ThemePicker(pt.x, pt.y));
-                }
+                self.open_pick(Pick::Theme, r, self.pick_at_down);
             }
             (0, Hit::ProfAdd) => {
                 if let Some(Tab::Settings(f)) = self.tabs.get_mut(self.active) {
@@ -3474,6 +4474,38 @@ impl Ui {
         let hit = self.hit_at(x, y);
         let mut repaint = hit != self.hover;
         self.hover = hit;
+        // Tooltip: shown after the mouse rests on a zone for a moment.
+        let key = self.tip_zones.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, t)| t.clone());
+        if key != self.tip_key {
+            self.tip_key = key;
+            if self.tip.take().is_some() {
+                repaint = true;
+            }
+            self.acts.push(if self.tip_key.is_some() { Act::Timer(TIMER_TIP, 550) } else { Act::KillTimer(TIMER_TIP) });
+        }
+        if let Some(k) = self.div_drag {
+            if let Some(d) = self.dividers.get(k).cloned() {
+                let ratio = if d.side { (x - d.parent.x - PANE_GAP / 2.0) / (d.parent.w - PANE_GAP).max(1.0) } else {
+                    (y - d.parent.y - PANE_GAP / 2.0) / (d.parent.h - PANE_GAP).max(1.0)
+                };
+                // Keep both sides at least the minimum pane size.
+                let m = self.mono();
+                let span = if d.side { d.parent.w } else { d.parent.h };
+                let min = if d.side { MIN_PANE_COLS as f32 * m.cell_w + SCROLLBAR_W } else { MIN_PANE_ROWS as f32 * m.cell_h };
+                let lim = (min / span.max(1.0)).min(0.45);
+                let ratio = ratio.clamp(lim, 1.0 - lim);
+                if let Some(Tab::Term(t)) = self.tabs.get_mut(self.active) {
+                    if let Some(Node::Split { ratio: r, .. }) = t.layout.at_mut(&d.path) {
+                        *r = ratio;
+                    }
+                }
+                self.compute_term_area();
+                self.resize_active();
+                // compute_term_area rebuilt the dividers; keep dragging the same one.
+                self.div_drag = self.dividers.iter().position(|e| e.path == d.path);
+            }
+            return true;
+        }
         if self.sb_drag.is_some() {
             self.scroll_to_y(y);
             return true;
@@ -3569,12 +4601,19 @@ impl Ui {
 
     fn on_wheel(&mut self, delta: i32, x: f32, y: f32) {
         let notches = delta as f32 / 120.0;
+        if self.menu.is_some() && self.confirm.is_none() {
+            self.menu_move(if delta > 0 { -1 } else { 1 } * notches.abs().round().max(1.0) as i32);
+            return;
+        }
         if self.confirm.is_some() || self.menu.is_some() || self.ctx.is_some() {
             return;
         }
         if Mods::now().ctrl {
             self.zoom(if delta > 0 { 1 } else { -1 });
             return;
+        }
+        if let Hit::Pane(k) = self.hit_at(x, y) {
+            self.focus_pane(k);
         }
         let is_term = matches!(self.tabs.get(self.active), Some(Tab::Term(_)));
         if let Some(Tab::Settings(f)) = self.tabs.get_mut(self.active) {
@@ -3692,7 +4731,11 @@ impl Ui {
             return true;
         }
         if shortcut && m.shift && letter(b'W') {
-            self.request_close(self.active);
+            self.request_close_pane();
+            return true;
+        }
+        if shortcut && m.shift && letter(b'P') {
+            self.open_menu(true);
             return true;
         }
         if shortcut && m.shift && letter(b'Z') {
@@ -3742,11 +4785,43 @@ impl Ui {
             self.paste();
             return true;
         }
+        let is_term = matches!(self.tabs.get(self.active), Some(Tab::Term(_)));
+        if is_term && self.menu.is_none() && shortcut && !m.shift && (vk == VK_UP || vk == VK_DOWN) && self.jump_prompt(vk == VK_UP) {
+            return true;
+        }
+        if is_term && self.menu.is_none() && m.alt && m.shift && !m.ctrl {
+            let side = match vk {
+                VK_OEM_PLUS | VK_ADD => Some(Some(true)),
+                VK_OEM_MINUS | VK_SUBTRACT => Some(Some(false)),
+                _ if letter(b'D') => Some(None),
+                _ => None,
+            };
+            if let Some(side) = side {
+                self.split_pane(side);
+                return true;
+            }
+        }
+        if is_term && self.menu.is_none() && m.alt && !m.shift && !m.ctrl {
+            let dir = match vk {
+                VK_LEFT => Some((-1, 0)),
+                VK_RIGHT => Some((1, 0)),
+                VK_UP => Some((0, -1)),
+                VK_DOWN => Some((0, 1)),
+                _ => None,
+            };
+            if let Some((dx, dy)) = dir {
+                if self.move_focus(dx, dy) {
+                    return true;
+                }
+            }
+        }
         if let Some(menu) = &mut self.menu {
             match vk {
                 VK_ESCAPE => self.menu = None,
-                VK_DOWN => menu.sel += 1,
-                VK_UP => menu.sel = menu.sel.saturating_sub(1),
+                VK_DOWN => self.menu_move(1),
+                VK_UP => self.menu_move(-1),
+                VK_NEXT => self.menu_move(8),
+                VK_PRIOR => self.menu_move(-8),
                 VK_RETURN => {
                     let i = menu.sel;
                     self.run_menu(i);
@@ -3801,7 +4876,8 @@ impl Ui {
                 let alive = t.s.alive();
                 let app_cursor = t.s.term.lock().parser.screen().application_cursor();
                 if !alive {
-                    self.close_tab(self.active);
+                    let id = t.s.id;
+                    self.close_pane(id);
                     return true;
                 }
                 if m.ctrl && !m.alt && letter(b'C') {
@@ -3882,7 +4958,8 @@ impl Ui {
             }
             Some(Tab::Term(t)) => {
                 if !t.s.alive() {
-                    self.close_tab(self.active);
+                    let id = t.s.id;
+                    self.close_pane(id);
                     return;
                 }
                 self.send(&keys::chars(c, alt));
@@ -3940,6 +5017,12 @@ impl Ui {
                     let cur = match self.hover {
                         Hit::Term if self.mouse_mode().is_none() || Mods::now().shift => IDC_IBEAM,
                         Hit::Field(_) | Hit::Rename | Hit::FindQuery => IDC_IBEAM,
+                        Hit::Divider(k) => match self.dividers.get(k) {
+                            Some(d) if d.side => IDC_SIZEWE,
+                            Some(_) => IDC_SIZENS,
+                            None => IDC_ARROW,
+                        },
+                        Hit::Pane(_) => IDC_IBEAM,
                         _ => IDC_ARROW,
                     };
                     unsafe {
@@ -3950,6 +5033,32 @@ impl Ui {
                     return Some(LRESULT(1));
                 }
                 None
+            }
+            WM_DROPFILES => {
+                let drop = windows::Win32::UI::Shell::HDROP(wp.0 as *mut _);
+                let mut paths = vec![];
+                unsafe {
+                    let n = windows::Win32::UI::Shell::DragQueryFileW(drop, u32::MAX, None);
+                    for i in 0..n {
+                        let len = windows::Win32::UI::Shell::DragQueryFileW(drop, i, None) as usize;
+                        let mut buf = vec![0u16; len + 1];
+                        let got = windows::Win32::UI::Shell::DragQueryFileW(drop, i, Some(&mut buf)) as usize;
+                        paths.push(String::from_utf16_lossy(&buf[..got]));
+                    }
+                    windows::Win32::UI::Shell::DragFinish(drop);
+                }
+                if let Some(Tab::Term(t)) = self.tabs.get(self.active) {
+                    let kind = t.s.kind.clone();
+                    let text = paths.iter().map(|p| quote_path(&kind, p)).collect::<Vec<_>>().join(" ");
+                    if !text.is_empty() {
+                        self.send(text.as_bytes());
+                        unsafe {
+                            let _ = SetForegroundWindow(h);
+                        }
+                    }
+                }
+                repaint(h);
+                Some(LRESULT(0))
             }
             WM_SIZE => {
                 repaint(h);
@@ -3992,6 +5101,10 @@ impl Ui {
                         self.acts.push(Act::KillTimer(TIMER_TOAST));
                     }
                     TIMER_FIND => self.acts.push(Act::KillTimer(TIMER_FIND)),
+                    TIMER_TIP => {
+                        self.acts.push(Act::KillTimer(TIMER_TIP));
+                        self.tip = self.tip_key.clone().map(|t| (t, self.mouse.0, self.mouse.1));
+                    }
                     TIMER_FLASH => {
                         self.flash = false;
                         self.acts.push(Act::KillTimer(TIMER_FLASH));
@@ -4055,6 +5168,9 @@ impl Ui {
             }
             WM_MOUSELEAVE => {
                 self.tracking = false;
+                self.tip_key = None;
+                self.tip = None;
+                self.acts.push(Act::KillTimer(TIMER_TIP));
                 if self.hover != Hit::None {
                     self.hover = Hit::None;
                     repaint(h);

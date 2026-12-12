@@ -19,6 +19,7 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 pub fn quit(app: &AppHandle) {
     panel::post(Cmd::SaveTabs);
+    bubble::shutdown();
     app.state::<Sessions>().close_all();
     let app = app.clone();
     std::thread::spawn(move || {
@@ -187,6 +188,7 @@ pub fn run() {
                 })
                 .build(),
         )
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
         .manage(Sessions::default())
@@ -207,6 +209,10 @@ pub fn run() {
                 eprintln!("bubble: {e}");
             }
             build_tray(&handle)?;
+            {
+                use tauri_plugin_notification::NotificationExt;
+                let _ = handle.notification().on_action(|_| panel::notification_clicked());
+            }
             if let Err(e) = register_hotkey(&handle, "", &s.hotkey) {
                 eprintln!("{e}");
             }

@@ -9,7 +9,12 @@ A floating terminal bubble for Windows. Click the bubble (bottom-right) to open 
 | Open / hide panel | Click the bubble, `Alt+``, tray icon, or the `–` button |
 | New terminal (default shell) | `+` or `Ctrl+Shift+T` |
 | Pick a shell / settings | `⌄` next to `+` |
-| Close tab | `×`, middle-click, or `Ctrl+Shift+W` |
+| Close tab / pane | `×`, middle-click, or `Ctrl+Shift+W` (closes the focused pane first) |
+| Command palette | `Ctrl+Shift+P` |
+| Split pane | `Alt+Shift+=` (right), `Alt+Shift+-` (down), `Alt+Shift+D` (auto); drag the divider to resize |
+| Move between panes | `Alt`+arrow keys, or click a pane |
+| Jump between prompts | `Ctrl+↑` / `Ctrl+↓` (red gutter marks are failed commands) |
+| Paste a file path | Drop files onto the terminal |
 | Switch tabs | `Ctrl+Tab` / `Ctrl+Shift+Tab` |
 | Copy / paste | Select + `Ctrl+C` (or right-click), `Ctrl+V` (or right-click with no selection); double-click selects a word |
 | Scroll back | Mouse wheel, `Shift+PgUp` / `Shift+PgDn` |

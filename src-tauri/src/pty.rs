@@ -8,7 +8,7 @@ use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, Pt
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::num::NonZeroU16;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// Default foreground/background reported to OSC 10/11 queries (follows the theme).
 static REPORT_FG: AtomicU32 = AtomicU32::new(0xe6edf3);
@@ -44,6 +44,70 @@ pub struct Cb {
     /// Shell integration state: None = the shell never reported a prompt; Some(true) = at
     /// its prompt; Some(false) = a command line was entered and is still running.
     pub at_prompt: Option<bool>,
+    /// Absolute lines of prompts (oldest first) with the exit code and run time (ms) of the
+    /// command run there.
+    pub marks: Vec<(u64, Option<i32>, Option<u64>)>,
+    /// A command finished since the reader last looked.
+    pub finished: Option<Finished>,
+    /// Where typed input started on the current prompt (screen row, col).
+    input_at: Option<(u16, u16)>,
+    cmd_start: Option<Instant>,
+    cmd_text: String,
+    /// Exit code from OSC 133;D, waiting for the prompt report that follows it.
+    pending_exit: Option<i32>,
+    /// cmd prints its prompt before every line of an echoing batch file: only trust a
+    /// prompt report if the cursor is still on that line when the output pauses.
+    defer_prompt: bool,
+    pending_prompt: Option<u64>,
+}
+
+/// A command that ran to completion (the prompt came back).
+#[derive(Clone, Debug)]
+pub struct Finished {
+    pub millis: u64,
+    pub cmd: String,
+    pub exit: Option<i32>,
+}
+
+const MAX_MARKS: usize = 1000;
+
+impl Cb {
+    /// The shell is back at its prompt; `abs` is the prompt's absolute line (None on the
+    /// alternate screen).
+    fn prompt_seen(&mut self, abs: Option<u64>) {
+        let exit = self.pending_exit.take();
+        if let Some(start) = self.cmd_start.take() {
+            let millis = start.elapsed().as_millis() as u64;
+            if let Some(m) = self.marks.last_mut() {
+                m.1 = exit;
+                m.2 = Some(millis);
+            }
+            self.finished = Some(Finished {
+                millis,
+                cmd: std::mem::take(&mut self.cmd_text),
+                exit,
+            });
+        }
+        if let Some(abs) = abs {
+            match self.marks.last() {
+                Some(m) if m.0 >= abs => {
+                    // Same line again (or the screen was cleared): replace.
+                    self.marks.retain(|m| m.0 < abs);
+                    self.marks.push((abs, None, None));
+                }
+                _ => self.marks.push((abs, None, None)),
+            }
+            if self.marks.len() > MAX_MARKS {
+                self.marks.drain(..self.marks.len() - MAX_MARKS);
+            }
+        }
+        self.at_prompt = Some(true);
+        self.input_at = None;
+    }
+}
+
+fn cursor_abs(dropped: u64, screen: &vt100::Screen) -> Option<u64> {
+    (!screen.alternate_screen()).then(|| dropped + screen.scrollback_len() as u64 + screen.cursor_position().0 as u64)
 }
 
 /// Folder from an OSC 9;9 / OSC 7 report, as a Windows path.
@@ -135,10 +199,20 @@ impl vt100::Callbacks for Cb {
         self.bell = true;
     }
 
-    fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
+    fn unhandled_osc(&mut self, screen: &mut vt100::Screen, params: &[&[u8]]) {
         if let Some(cwd) = parse_cwd_osc(params) {
             self.cwd = Some(cwd);
-            self.at_prompt = Some(true);
+            let abs = cursor_abs(self.dropped, screen);
+            if self.defer_prompt {
+                self.pending_prompt = Some(abs.unwrap_or(0));
+            } else {
+                self.prompt_seen(abs);
+            }
+            return;
+        }
+        // OSC 133;D;<exit> - command finished (sent by Caret's prompt hooks).
+        if params.len() >= 2 && params[0] == b"133" && params[1] == b"D" {
+            self.pending_exit = params.get(2).and_then(|p| std::str::from_utf8(p).ok()).and_then(|s| s.trim().parse().ok());
             return;
         }
 
@@ -177,6 +251,8 @@ pub struct Session {
     /// Bytes received so far (activity indicator).
     pub output: AtomicU64,
     pub created: Instant,
+    /// A thread is waiting for output to pause to confirm a cmd prompt.
+    confirming: AtomicBool,
     writer: Mutex<Option<Box<dyn Write + Send>>>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
@@ -247,11 +323,17 @@ impl Sessions {
             pid,
             output: AtomicU64::new(0),
             created: Instant::now(),
+            confirming: AtomicBool::new(false),
             writer: Mutex::new(Some(writer)),
             master: Mutex::new(Some(pair.master)),
             killer: Mutex::new(killer),
             term: Mutex::new(Term {
-                parser: vt100::Parser::new_with_callbacks(nz(size.rows), nz(size.cols), scrollback, Cb::default()),
+                parser: vt100::Parser::new_with_callbacks(
+                    nz(size.rows),
+                    nz(size.cols),
+                    scrollback,
+                    Cb { defer_prompt: integration && profile.kind == "cmd", ..Cb::default() },
+                ),
                 alive: true,
             }),
         });
@@ -266,7 +348,12 @@ impl Sessions {
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) | Err(_) => break,
-                        Ok(n) => s.feed(&buf[..n]),
+                        Ok(n) => {
+                            if s.feed(&buf[..n]) && !s.confirming.swap(true, Ordering::SeqCst) {
+                                let s = s.clone();
+                                std::thread::spawn(move || s.confirm_prompt());
+                            }
+                        }
                     }
                 }
             })
@@ -310,19 +397,72 @@ impl Sessions {
     }
 }
 
+fn t_pending(s: &Session) -> bool {
+    s.term.lock().parser.callbacks().pending_prompt.is_some()
+}
+
 impl Session {
-    fn feed(&self, data: &[u8]) {
+    /// Process output. True if a cmd prompt report waits for confirmation.
+    fn feed(&self, data: &[u8]) -> bool {
         self.output.fetch_add(data.len() as u64, Ordering::Relaxed);
-        let (replies, bell) = {
+        let (replies, bell, finished, pending) = {
             let mut t = self.term.lock();
             t.parser.process(data);
             let cb = t.parser.callbacks_mut();
-            (std::mem::take(&mut cb.replies), cb.bell)
+            (std::mem::take(&mut cb.replies), cb.bell, cb.finished.take(), cb.pending_prompt.is_some())
         };
         if !replies.is_empty() {
-            let _ = self.write(&replies);
+            let _ = self.write_raw(&replies);
+        }
+        if let Some(f) = finished {
+            crate::panel::command_finished(self.id, f);
         }
         crate::panel::notify_output(self.created.elapsed().as_millis() > 4000, bell);
+        pending
+    }
+
+    /// cmd: accept a prompt report once output pauses with the cursor still on the prompt
+    /// line. An echoing batch file prints the prompt followed by the command and moves on.
+    fn confirm_prompt(&self) {
+        let mut finished = None;
+        loop {
+            let before = self.output.load(Ordering::Relaxed);
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let mut t = self.term.lock();
+            let Some(_) = t.parser.callbacks().pending_prompt else {
+                drop(t);
+                self.confirming.store(false, Ordering::SeqCst);
+                // A report may have arrived while this thread was finishing.
+                if t_pending(self) && !self.confirming.swap(true, Ordering::SeqCst) {
+                    continue;
+                }
+                break;
+            };
+            if self.output.load(Ordering::Relaxed) != before {
+                continue; // still printing
+            }
+            // ConPTY can deliver the report before the text printed ahead of it, so judge by
+            // the screen: the cursor waits at the end of a prompt-looking line.
+            let scr = t.parser.screen();
+            let (row, col) = scr.cursor_position();
+            let before_cursor = scr.contents_between(row, 0, row, col);
+            let after_cursor = scr.contents_between(row, col, row, scr.size().1.get());
+            let cwd = t.parser.callbacks().cwd.clone();
+            let looks = col > 0
+                && after_cursor.trim().is_empty()
+                && (before_cursor.trim_end().ends_with('>') || cwd.is_some_and(|c| before_cursor.contains(c.trim_end_matches('\\'))));
+            let now = cursor_abs(t.parser.callbacks().dropped, scr);
+            let cb = t.parser.callbacks_mut();
+            cb.pending_prompt = None;
+            if looks {
+                cb.prompt_seen(now);
+                finished = finished.or(cb.finished.take());
+            }
+        }
+        if let Some(f) = finished {
+            crate::panel::command_finished(self.id, f);
+        }
+        crate::panel::notify();
     }
 
     pub fn alive(&self) -> bool {
@@ -333,14 +473,53 @@ impl Session {
         self.term.lock().parser.callbacks().title.clone().unwrap_or_else(|| self.name.clone())
     }
 
+    /// Keyboard/paste input: also tracks the command line being entered at a prompt.
     pub fn write(&self, data: &[u8]) -> Result<(), String> {
-        if data.contains(&b'\r') {
+        {
             let mut t = self.term.lock();
-            let cb = t.parser.callbacks_mut();
-            if cb.at_prompt.is_some() {
-                cb.at_prompt = Some(false);
+            let cb = t.parser.callbacks();
+            if cb.at_prompt == Some(true) {
+                let enter = data.contains(&b'\r');
+                let input_at = cb.input_at;
+                let dropped = cb.dropped;
+                let scr = t.parser.screen();
+                let cur = scr.cursor_position();
+                let start = input_at.unwrap_or(cur);
+                let main = !scr.alternate_screen();
+                let line = dropped + scr.scrollback_len() as u64 + start.0 as u64;
+                let text = if enter && main && (start.0, start.1) <= cur {
+                    scr.contents_between(start.0, start.1, cur.0, cur.1)
+                } else {
+                    String::new()
+                };
+                let cb = t.parser.callbacks_mut();
+                // An empty Enter is not a command (and would repeat the last exit code).
+                let typed = input_at.is_some() || data.iter().any(|&b| b != b'\r' && b != b'\n');
+                if enter && !typed {
+                    cb.at_prompt = Some(false);
+                    cb.input_at = None;
+                } else if enter {
+                    cb.at_prompt = Some(false);
+                    cb.cmd_start = Some(Instant::now());
+                    cb.cmd_text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    cb.input_at = None;
+                    // Point the prompt's mark at the line the command was typed on.
+                    if main {
+                        if let Some(m) = cb.marks.last_mut() {
+                            if line >= m.0 && line - m.0 < 8 {
+                                m.0 = line;
+                            }
+                        }
+                    }
+                } else if cb.input_at.is_none() {
+                    cb.input_at = Some(start);
+                }
             }
         }
+        self.write_raw(data)
+    }
+
+    fn write_raw(&self, data: &[u8]) -> Result<(), String> {
         let mut w = self.writer.lock();
         match w.as_mut() {
             Some(w) => w.write_all(data).and_then(|_| w.flush()).map_err(|e| e.to_string()),
@@ -374,7 +553,15 @@ impl Session {
 
     /// Drop the scrollback history (the visible screen stays).
     pub fn clear_scrollback(&self) {
-        self.term.lock().parser.process(b"\x1b[3J");
+        let mut t = self.term.lock();
+        // Keep absolute line numbers of what stays on screen (selection, prompt marks).
+        let gone = t.parser.screen().scrollback_len() as u64;
+        t.parser.process(b"\x1b[3J");
+        let cb = t.parser.callbacks_mut();
+        cb.dropped += gone;
+        let first = cb.dropped;
+        cb.marks.retain(|m| m.0 >= first);
+        drop(t);
         crate::panel::notify();
     }
 
@@ -417,15 +604,14 @@ fn add_shell_integration(kind: &str, args: &mut Vec<String>, env: &mut BTreeMap<
                 args.push("-NoExit".into());
                 args.push("-Command".into());
                 args.push(
-                    "$global:__caret_prompt=$function:prompt; function global:prompt { $e=[char]27; \
-                     [Console]::Write(\"$e]9;9;`\"$((Get-Location).ProviderPath)`\"$e\\\"); & $global:__caret_prompt }"
+                    r#"$global:__caret_prompt=$function:prompt; function global:prompt { $s=$?; $c=$global:LASTEXITCODE; $x=if($s){0}elseif($c){$c}else{1}; $e=[char]27; [Console]::Write("$e]133;D;$x$e\$e]9;9;`"$((Get-Location).ProviderPath)`"$e\"); & $global:__caret_prompt }"#
                         .into(),
                 );
             }
         }
         "git" | "msys2" => {
             // $PWD is an MSYS path (/c/...); Caret converts it (no cygpath fork per prompt).
-            let hook = r#"printf '\033]9;9;%s\033\\' "$PWD""#;
+            let hook = r#"printf '\033]133;D;%s\033\\\033]9;9;%s\033\\' "$?" "$PWD""#;
             let cur = env.get("PROMPT_COMMAND").cloned().unwrap_or_default();
             let v = if cur.is_empty() { hook.to_string() } else { format!("{hook}; {cur}") };
             env.insert("PROMPT_COMMAND".into(), v);
@@ -475,4 +661,5 @@ fn busy_tree(pid: u32) -> bool {
     }
     false
 }
+
 

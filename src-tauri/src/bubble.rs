@@ -18,10 +18,17 @@ static APP: OnceLock<AppHandle> = OnceLock::new();
 static BADGE: AtomicBool = AtomicBool::new(false);
 /// Terminal activity while the panel is hidden: 0 none, 1 output, 2 bell.
 static ATTENTION: AtomicU8 = AtomicU8::new(0);
+/// The user wants the bubble shown (setting / tray / menu).
+static USER_VISIBLE: AtomicBool = AtomicBool::new(false);
+/// Hidden because a fullscreen app is in front on the bubble's monitor.
+static SUPPRESSED: AtomicBool = AtomicBool::new(false);
+static APPBAR: AtomicBool = AtomicBool::new(false);
 
 const WM_APP_ACTIVE: u32 = WM_APP + 1;
 const WM_APP_VISIBLE: u32 = WM_APP + 2;
 const WM_APP_REDRAW: u32 = WM_APP + 3;
+/// Appbar notifications from the shell (ABN_FULLSCREENAPP).
+const WM_APP_APPBAR: u32 = WM_APP + 4;
 const DRAG_THRESHOLD: i32 = 4;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
@@ -97,11 +104,123 @@ pub fn create(app: &AppHandle, logical_size: u32, pos: Option<(i32, i32)>, visib
         };
         SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, px, px, SWP_NOACTIVATE)?;
         render(hwnd);
+        USER_VISIBLE.store(visible, Ordering::SeqCst);
         if visible {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
+
+        // Fullscreen detection without polling: the shell tells appbars when a fullscreen
+        // app opens/closes, and a WinEvent hook reports foreground changes.
+        let mut abd = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            hWnd: hwnd,
+            uCallbackMessage: WM_APP_APPBAR,
+            ..Default::default()
+        };
+        APPBAR.store(windows::Win32::UI::Shell::SHAppBarMessage(ABM_NEW, &mut abd) != 0, Ordering::SeqCst);
+        let _ = windows::Win32::UI::Accessibility::SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(on_foreground),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
     }
+    check_fullscreen(); // a fullscreen app may already be in front
     Ok(())
+}
+
+use windows::Win32::UI::Shell::{APPBARDATA, ABM_NEW, ABM_REMOVE, ABN_FULLSCREENAPP};
+
+/// Unregister the appbar (call before exiting).
+pub fn shutdown() {
+    if let Some(h) = hwnd() {
+        if APPBAR.swap(false, Ordering::SeqCst) {
+            let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: h, ..Default::default() };
+            unsafe {
+                windows::Win32::UI::Shell::SHAppBarMessage(ABM_REMOVE, &mut abd);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn on_foreground(
+    _: windows::Win32::UI::Accessibility::HWINEVENTHOOK,
+    _: u32,
+    _: HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    check_fullscreen();
+}
+
+/// Is `w` a fullscreen window (covers its whole monitor) on monitor `mon`?
+fn fullscreen_on(w: HWND, mon: HMONITOR) -> bool {
+    unsafe {
+        if w.0.is_null() || !IsWindowVisible(w).as_bool() || IsIconic(w).as_bool() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(w, Some(&mut pid));
+        if pid == std::process::id() {
+            return false;
+        }
+        let mut cls = [0u16; 64];
+        let n = GetClassNameW(w, &mut cls) as usize;
+        let cls = String::from_utf16_lossy(&cls[..n]);
+        if matches!(cls.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+            return false; // the desktop also covers the monitor
+        }
+        // A maximized window with a title bar is not fullscreen (it covers the whole
+        // monitor when the taskbar auto-hides).
+        let style = GetWindowLongW(w, GWL_STYLE) as u32;
+        if IsZoomed(w).as_bool() && style & WS_CAPTION.0 == WS_CAPTION.0 {
+            return false;
+        }
+        if MonitorFromWindow(w, MONITOR_DEFAULTTONULL) != mon {
+            return false;
+        }
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let mut r = RECT::default();
+        if !GetMonitorInfoW(mon, &mut mi).as_bool() || GetWindowRect(w, &mut r).is_err() {
+            return false;
+        }
+        let m = mi.rcMonitor;
+        r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
+    }
+}
+
+/// Re-evaluate whether a fullscreen app hides the bubble.
+fn check_fullscreen() {
+    let Some(h) = hwnd() else { return };
+    let enabled = APP.get().map(|a| a.state::<crate::config::Store>().get().hide_bubble_fullscreen).unwrap_or(false);
+    let full = enabled && unsafe { fullscreen_on(GetForegroundWindow(), MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST)) };
+    if SUPPRESSED.swap(full, Ordering::SeqCst) != full {
+        apply_visibility(h);
+    }
+}
+
+fn apply_visibility(h: HWND) {
+    let show = USER_VISIBLE.load(Ordering::SeqCst) && !SUPPRESSED.load(Ordering::SeqCst);
+    unsafe {
+        let _ = ShowWindow(h, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        if show {
+            let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
+        }
+    }
+}
+
+/// Thread-safe: re-check fullscreen state (e.g. after the setting changed).
+pub fn recheck_fullscreen() {
+    if let Some(h) = hwnd() {
+        unsafe {
+            let _ = PostMessageW(Some(h), WM_APP_APPBAR, WPARAM(ABN_FULLSCREENAPP as usize), LPARAM(0));
+        }
+    }
 }
 
 /// Thread-safe: highlight the bubble while the panel is open.
@@ -141,6 +260,7 @@ pub fn set_attention(level: u8) {
 }
 
 pub fn set_visible(visible: bool) {
+    USER_VISIBLE.store(visible, Ordering::SeqCst);
     if let Some(h) = hwnd() {
         unsafe {
             let _ = PostMessageW(Some(h), WM_APP_VISIBLE, WPARAM(visible as usize), LPARAM(0));
@@ -148,8 +268,9 @@ pub fn set_visible(visible: bool) {
     }
 }
 
+/// Whether the user wants the bubble shown (it may be hidden by a fullscreen app).
 pub fn is_visible() -> bool {
-    hwnd().map(|h| unsafe { IsWindowVisible(h).as_bool() }).unwrap_or(false)
+    USER_VISIBLE.load(Ordering::SeqCst)
 }
 
 /// Bubble rect, its monitor's work area, and DPI (physical pixels).
@@ -452,9 +573,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_APP_VISIBLE => {
-            let _ = ShowWindow(hwnd, if wparam.0 != 0 { SW_SHOWNOACTIVATE } else { SW_HIDE });
-            if wparam.0 != 0 {
-                let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
+            apply_visibility(hwnd);
+            LRESULT(0)
+        }
+        WM_APP_APPBAR => {
+            if wparam.0 as u32 == ABN_FULLSCREENAPP {
+                check_fullscreen();
             }
             LRESULT(0)
         }
