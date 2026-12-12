@@ -22,8 +22,6 @@ pub enum Status {
 #[derive(Clone, Debug)]
 pub struct Info {
     pub version: String,
-    pub date: Option<String>,
-    pub notes: String,
 }
 
 struct State {
@@ -88,11 +86,7 @@ pub fn check(app: &AppHandle, manual: bool) {
             let mut s = STATE.lock();
             match result {
                 Ok(Some(u)) => {
-                    s.info = Some(Info {
-                        version: u.version.clone(),
-                        date: u.date.map(|d| d.date().to_string()),
-                        notes: plain_notes(u.body.as_deref().unwrap_or("")),
-                    });
+                    s.info = Some(Info { version: u.version.clone() });
                     s.update = Some(u);
                     s.status = Status::Available;
                     if !manual {
@@ -197,49 +191,5 @@ fn short_error(e: &str) -> String {
         format!("{}…", e.chars().take(119).collect::<String>())
     } else {
         e.to_string()
-    }
-}
-
-/// Release notes are markdown; render them as tidy plain text.
-fn plain_notes(md: &str) -> String {
-    let mut out = String::new();
-    let mut blank = false;
-    for line in md.lines() {
-        let t = line.trim_end();
-        let indent = t.len() - t.trim_start().len();
-        let mut s = t.trim_start().to_string();
-        if s.is_empty() {
-            if !out.is_empty() {
-                blank = true;
-            }
-            continue;
-        }
-        if s.starts_with('#') {
-            s = s.trim_start_matches('#').trim().to_string();
-        } else if let Some(rest) = s.strip_prefix("- ").or_else(|| s.strip_prefix("* ")).or_else(|| s.strip_prefix("+ ")) {
-            s = format!("{}• {rest}", "  ".repeat(indent / 2));
-        }
-        // [text](url) -> text
-        while let (Some(a), Some(b)) = (s.find("]("), s.find('[')) {
-            let Some(c) = s[a..].find(')').map(|c| a + c) else { break };
-            if b > a {
-                break;
-            }
-            s = format!("{}{}{}", &s[..b], &s[b + 1..a], &s[c + 1..]);
-        }
-        s = s.replace("**", "").replace("__", "").replace('`', "");
-        if blank {
-            out.push('\n');
-            blank = false;
-        }
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str(&s);
-    }
-    if out.is_empty() {
-        "No release notes.".into()
-    } else {
-        out
     }
 }

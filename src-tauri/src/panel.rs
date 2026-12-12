@@ -3778,21 +3778,6 @@ impl Ui {
         }
         hits.push((Hit::Check(CHK_AUTO_UPDATE), checkbox(cv, x, y, "Check for updates automatically", f.checks[CHK_AUTO_UPDATE])));
         y += 20.0 + 12.0;
-        if let (Status::Available | Status::Downloading(..) | Status::Installing, Some(i)) = (&status, &info) {
-            let head = match &i.date {
-                Some(d) => format!("What's new in v{}  ·  {d}", i.version),
-                None => format!("What's new in v{}", i.version),
-            };
-            cv.text(&head, &gfx::format("Segoe UI", 13.0, true, Align::Left), R::new(x, y, cw, 20.0), C::rgb(th().text));
-            y += 20.0 + 8.0;
-            if let Some((l, hh)) = gfx::wrapped_layout(&i.notes, 12.5, cw - 24.0) {
-                let bx = R::new(x, y, cw, hh + 20.0);
-                cv.round(bx, 6.0, C::rgb(th().surface));
-                cv.stroke_round(bx, 6.0, C::rgb(th().border), 1.0);
-                cv.text_layout(&l, x + 12.0, y + 10.0, C::rgb(th().text));
-                y += bx.h + 12.0;
-            }
-        }
         y += 8.0;
 
         let hint = "Extra MSYS2 locations (msys2Roots) and custom shell environment variables are edited in settings.json.";
