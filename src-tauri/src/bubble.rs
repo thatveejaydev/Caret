@@ -341,8 +341,8 @@ fn paint(px: i32, hover: bool, active: bool) -> Vec<u8> {
     let ring = if active { (0.35, 0.65, 1.0) } else { (1.0, 1.0, 1.0) };
     let ring_a = if active { 0.95 } else { 0.10 };
     let fg = (1.0, 1.0, 1.0);
-    // Cursor bar, in units of r: x ±0.178, y -0.623..0.621 (from the 1024 px artwork).
-    let (bar_hx, bar_hy, bar_cy) = (r * 0.178, r * 0.622, -r * 0.001);
+    // Cursor bar, in units of r: x ±0.178, y ±0.521 (from the 1024 px artwork).
+    let (bar_hx, bar_hy, bar_cy) = (r * 0.178, r * 0.521, 0.0);
     let badge = BADGE.load(Ordering::SeqCst);
     let attention = ATTENTION.load(Ordering::SeqCst);
 
