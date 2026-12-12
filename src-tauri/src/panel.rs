@@ -3305,13 +3305,10 @@ impl Ui {
         };
         let tab = &mut tt.panes[k];
         let (cw, ch) = (mono.cell_w, mono.cell_h);
-        let mut zones: Vec<(R, String)> = vec![];
         let mut term = tab.s.term.lock();
         let dropped = term.parser.callbacks().dropped;
-        let marks: Vec<(u64, Option<i32>, Option<u64>)> = term.parser.callbacks().marks.iter().copied().filter(|m| m.0 >= dropped).collect();
         let scr = term.parser.screen_mut();
         let sb_len = scr.scrollback_len();
-        let alt_screen = scr.alternate_screen();
         let total = dropped + sb_len as u64;
         if tab.scroll > 0 {
             tab.scroll += total.saturating_sub(tab.last_total) as usize;
@@ -3454,30 +3451,6 @@ impl Ui {
             }
         }
         cv.unclip();
-        // Prompt marks in the left gutter (red: the command failed).
-        if !alt_screen && !marks.is_empty() {
-            let top = abs_line(dropped, sb_len, tab.scroll, 0);
-            for &(line, exit, millis) in &marks {
-                let r = line as i64 - top;
-                if r < 0 || r >= rows as i64 {
-                    continue;
-                }
-                let col = match exit {
-                    Some(c) if c != 0 => C::rgb(0xf85149),
-                    _ => C(th().muted, 0.55),
-                };
-                let y = area.y + r as f32 * ch;
-                cv.round(R::new(area.x - 4.0, y + 3.0, 2.0, (ch - 6.0).max(3.0)), 1.0, col);
-                let took = millis.map(|ms| if ms < 1000 { format!("took {ms} ms") } else { format!("took {}", fmt_duration(ms)) });
-                let text = match (exit, took) {
-                    (Some(c), Some(t)) => format!("{t}  ·  exit {c}"),
-                    (None, Some(t)) => t,
-                    (Some(c), None) => format!("exit {c}"),
-                    (None, None) => continue,
-                };
-                zones.push((R::new(area.x - 8.0, y, 8.0, ch), text));
-            }
-        }
         // Scrollbar thumb (overlay, only while hovering or scrolled back).
         let track = R::new(area.right() - SCROLLBAR_W, area.y, SCROLLBAR_W, rows as f32 * ch);
         if sb_len > 0 && (hover_term || tab.scroll > 0) {
@@ -3490,7 +3463,6 @@ impl Ui {
         scr.set_scrollback(0);
         drop(term);
         self.mono = Some(mono);
-        self.tip_zones.extend(zones);
         if !is_focus {
             self.hits.push((Hit::Pane(k), area));
             return;
