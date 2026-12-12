@@ -24,18 +24,33 @@ pub struct Profile {
     pub env: BTreeMap<String, String>,
     #[serde(skip)]
     pub cwd: Option<String>,
+    /// Executable whose icon represents this shell in the UI.
+    #[serde(skip)]
+    pub icon: Option<String>,
 }
 
 fn p(id: &str, name: &str, kind: &str, command: impl Into<String>, args: &[&str]) -> Profile {
+    let command: String = command.into();
     Profile {
         id: id.into(),
         name: name.into(),
         kind: kind.into(),
-        command: command.into(),
+        command: command.clone(),
         args: args.iter().map(|s| s.to_string()).collect(),
         env: BTreeMap::new(),
         cwd: None,
+        icon: Some(command.clone()),
     }
+}
+
+/// Resolve a custom profile's command to an executable path for its icon.
+fn resolve_exe(command: &str) -> Option<String> {
+    let p = Path::new(command);
+    if p.is_absolute() {
+        return p.is_file().then(|| command.to_string());
+    }
+    let name = if p.extension().is_some() { command.to_string() } else { format!("{command}.exe") };
+    find_on_path(&name).map(|p| p.to_string_lossy().into_owned())
 }
 
 static DETECTED: OnceLock<Vec<Profile>> = OnceLock::new();
@@ -57,6 +72,7 @@ pub fn all(settings: &Settings) -> Vec<Profile> {
             args: c.args.clone(),
             env: c.env.clone(),
             cwd: c.cwd.clone(),
+            icon: resolve_exe(&c.command),
         });
     }
     list
@@ -93,6 +109,11 @@ fn detect(settings: &Settings) -> Vec<Profile> {
         let bash = git.join(r"bin\bash.exe");
         if bash.exists() {
             let mut prof = p("gitbash", "Git Bash", "git", bash.to_string_lossy(), &["--login", "-i"]);
+            // bash.exe has a generic icon; git-bash.exe carries the Git Bash one.
+            let gb = git.join("git-bash.exe");
+            if gb.exists() {
+                prof.icon = Some(gb.to_string_lossy().into_owned());
+            }
             prof.env.insert("TERM".into(), "xterm-256color".into());
             prof.env.insert("CHERE_INVOKING".into(), "1".into());
             out.push(prof);
@@ -114,6 +135,11 @@ fn detect(settings: &Settings) -> Vec<Profile> {
                 bash.to_string_lossy(),
                 &["--login", "-i"],
             );
+            let launcher = root.join(format!("{}.exe", sys.to_lowercase()));
+            let launcher = if launcher.exists() { launcher } else { root.join("msys2.exe") };
+            if launcher.exists() {
+                prof.icon = Some(launcher.to_string_lossy().into_owned());
+            }
             prof.env.insert("MSYSTEM".into(), sys.into());
             prof.env.insert("CHERE_INVOKING".into(), "1".into());
             prof.env.insert("TERM".into(), "xterm-256color".into());

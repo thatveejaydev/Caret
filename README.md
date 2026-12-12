@@ -43,8 +43,10 @@ Requirements: Rust (MSVC toolchain), VS Build Tools with C++, Node 20+ (only for
 npm install
 $env:TAURI_SIGNING_PRIVATE_KEY = "$HOME\.tauri\caret.key"; $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = ""
 npx tauri build          # installer + .sig: src-tauri\target\release\bundle\nsis\Caret_0.0.1_x64-setup.exe
-cd src-tauri; cargo run  # development (no signing key needed)
+npm run dev             # development: runs as "Caret Dev" beside an installed Caret
 ```
+
+`npm run dev` merges `src-tauri/tauri.dev.conf.json` (own identifier, so its own single-instance lock and settings in `%APPDATA%\dev.caret.terminal.dev`). Plain `cargo run` uses the release identifier and just hands off to an installed Caret if one is running. Debug builds never auto-check for updates or run the installer unless `CARET_UPDATE_URL` is set.
 
 `tauri build` signs the installer for the updater, so it needs the private key (`~\.tauri\caret.key`). Back that file up: without it, installed copies can never be updated again.
 

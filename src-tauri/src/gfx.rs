@@ -299,6 +299,8 @@ pub struct Canvas {
     rt: ID2D1HwndRenderTarget,
     brush: ID2D1SolidColorBrush,
     pub scale: f32,
+    /// Executable icons as bitmaps for this target, keyed by (path, pixel size).
+    icons: RefCell<HashMap<(String, u32), Option<ID2D1Bitmap>>>,
 }
 
 impl Canvas {
@@ -322,7 +324,7 @@ impl Canvas {
             let rt = f.d2d.CreateHwndRenderTarget(&props, &hprops).ok()?;
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
             let brush = rt.CreateSolidColorBrush(&C::rgb(0).d2d(), None).ok()?;
-            Some(Canvas { rt, brush, scale: dpi as f32 / 96.0 })
+            Some(Canvas { rt, brush, scale: dpi as f32 / 96.0, icons: RefCell::default() })
         })
     }
 
@@ -428,11 +430,104 @@ impl Canvas {
         }
     }
 
+    /// Draw an executable's icon into `r` (square, DIPs). False if it has no usable icon.
+    pub fn icon(&self, path: &str, r: R) -> bool {
+        let px = (r.w.min(r.h) * self.scale).round().max(1.0) as u32;
+        let mut cache = self.icons.borrow_mut();
+        let bmp = cache.entry((path.to_string(), px)).or_insert_with(|| {
+            let pixels = exe_icon_pixels(path, px)?;
+            let props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: 96.0 * self.scale,
+                dpiY: 96.0 * self.scale,
+            };
+            unsafe {
+                self.rt
+                    .CreateBitmap(D2D_SIZE_U { width: px, height: px }, Some(pixels.as_ptr() as _), px * 4, &props)
+                    .ok()
+            }
+        });
+        let Some(b) = bmp else { return false };
+        let side = px as f32 / self.scale;
+        let x = self.snap(r.x + (r.w - side) / 2.0);
+        let y = self.snap(r.y + (r.h - side) / 2.0);
+        let dst = R::new(x, y, side, side);
+        unsafe {
+            self.rt.DrawBitmap(&*b, Some(&dst.d2d()), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+        }
+        true
+    }
+
     pub fn clip(&self, r: R) {
         unsafe { self.rt.PushAxisAlignedClip(&r.d2d(), D2D1_ANTIALIAS_MODE_ALIASED) };
     }
 
     pub fn unclip(&self) {
         unsafe { self.rt.PopAxisAlignedClip() };
+    }
+}
+
+/// Extract an executable's icon at `px`×`px` as premultiplied top-down BGRA.
+fn exe_icon_pixels(path: &str, px: u32) -> Option<Vec<u8>> {
+    use windows::Win32::Graphics::Gdi::*;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        let mut name = [0u16; 260];
+        let w = wide(path);
+        let n = w.len().min(259);
+        name[..n].copy_from_slice(&w[..n]);
+        let mut icons = [HICON::default()];
+        let got = PrivateExtractIconsW(&name, 0, px as i32, px as i32, Some(&mut icons), None, 0);
+        if got == 0 || got == u32::MAX || icons[0].is_invalid() {
+            return None;
+        }
+        let icon = icons[0];
+        let out = (|| {
+            let mut info = ICONINFO::default();
+            GetIconInfo(icon, &mut info).ok()?;
+            let dc = CreateCompatibleDC(None);
+            let mut bi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: px as i32,
+                    biHeight: -(px as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let len = (px * px * 4) as usize;
+            let mut color = vec![0u8; len];
+            let ok = !info.hbmColor.is_invalid()
+                && GetDIBits(dc, info.hbmColor, 0, px, Some(color.as_mut_ptr() as _), &mut bi, DIB_RGB_COLORS) != 0;
+            // Legacy icons without alpha: take transparency from the AND mask.
+            if ok && color.chunks(4).all(|p| p[3] == 0) {
+                let mut mask = vec![0u8; len];
+                if GetDIBits(dc, info.hbmMask, 0, px, Some(mask.as_mut_ptr() as _), &mut bi, DIB_RGB_COLORS) != 0 {
+                    for (c, m) in color.chunks_mut(4).zip(mask.chunks(4)) {
+                        c[3] = if m[0] == 0 { 255 } else { 0 };
+                    }
+                }
+            }
+            let _ = DeleteDC(dc);
+            if !info.hbmColor.is_invalid() {
+                let _ = DeleteObject(info.hbmColor.into());
+            }
+            let _ = DeleteObject(info.hbmMask.into());
+            if !ok {
+                return None;
+            }
+            for p in color.chunks_mut(4) {
+                let a = p[3] as u32;
+                for c in &mut p[..3] {
+                    *c = ((*c as u32 * a + 127) / 255) as u8;
+                }
+            }
+            Some(color)
+        })();
+        let _ = DestroyIcon(icon);
+        out
     }
 }

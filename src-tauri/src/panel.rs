@@ -14,7 +14,9 @@ use std::time::Instant;
 use tauri::{AppHandle, Manager};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea;
+use windows::Win32::Graphics::Dwm::{
+    DwmExtendFrameIntoClientArea, DwmFlush, DwmSetWindowAttribute, DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED,
+};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -167,6 +169,23 @@ enum Hit {
     UpdCheck,
     UpdInstall,
     UpdPage,
+    MenuQuery,
+    CtxBox,
+    CtxItem(u8),
+    CtxColor(usize),
+    Rename,
+}
+
+/// A tab being dragged to a new position.
+#[derive(Clone, Copy, Debug)]
+struct TabDrag {
+    /// Current index of the dragged tab (follows it as it moves).
+    idx: usize,
+    /// Mouse x at press, to tell a click from a drag.
+    start_x: f32,
+    /// Offset of the mouse from the tab's left edge.
+    grab: f32,
+    moved: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, PartialOrd, Debug)]
@@ -204,49 +223,178 @@ struct TermTab {
     scroll: usize,
     last_total: u64,
     sel: Option<Sel>,
+    /// User-chosen name (overrides the shell's title).
+    name: Option<String>,
+    /// Tab colour (0xRRGGBB).
+    color: Option<u32>,
 }
+
+impl TermTab {
+    fn new(s: Arc<Session>) -> Self {
+        TermTab { s, scroll: 0, last_total: 0, sel: None, name: None, color: None }
+    }
+    fn title(&self) -> String {
+        self.name.clone().unwrap_or_else(|| self.s.title())
+    }
+}
+
+/// Tab colours offered in the context menu (None = default).
+const TAB_COLORS: [Option<u32>; 9] =
+    [None, Some(0xf85149), Some(0xdb6d28), Some(0xd29922), Some(0x3fb950), Some(0x39c5cf), Some(0x58a6ff), Some(0xbc8cff), Some(0xf778ba)];
+
+/// Right-click menu on a tab.
+#[derive(Clone, Copy, Debug)]
+struct Ctx {
+    tab: usize,
+    x: f32,
+    y: f32,
+}
+
+const CTX_RENAME: u8 = 0;
+const CTX_DUPLICATE: u8 = 1;
+const CTX_CLOSE: u8 = 2;
 
 #[derive(Default)]
 struct Field {
     label: &'static str,
     value: String,
     caret: usize, // byte index
+    /// Other end of the selection (byte index); the selection is anchor..caret.
+    anchor: Option<usize>,
 }
 
 impl Field {
     fn new(label: &'static str, value: String) -> Self {
         let caret = value.len();
-        Self { label, value, caret }
+        Self { label, value, caret, anchor: None }
+    }
+    /// Selected byte range, if non-empty.
+    fn sel(&self) -> Option<(usize, usize)> {
+        let a = self.anchor?;
+        (a != self.caret).then(|| (a.min(self.caret), a.max(self.caret)))
+    }
+    fn select_all(&mut self) {
+        self.anchor = Some(0);
+        self.caret = self.value.len();
+    }
+    /// Select the word (or run of non-word characters) around the caret.
+    fn select_word(&mut self) {
+        let is_w = |c: char| c.is_alphanumeric() || c == '_';
+        let at = self.value[self.caret..].chars().next().or_else(|| self.value[..self.caret].chars().last());
+        let Some(kind) = at.map(is_w) else { return };
+        let mut a = self.caret;
+        for (i, c) in self.value[..self.caret].char_indices().rev() {
+            if is_w(c) != kind {
+                break;
+            }
+            a = i;
+        }
+        let mut b = self.caret;
+        for (i, c) in self.value[self.caret..].char_indices() {
+            if is_w(c) != kind {
+                break;
+            }
+            b = self.caret + i + c.len_utf8();
+        }
+        self.anchor = Some(a);
+        self.caret = b;
+    }
+    fn selected_text(&self) -> Option<String> {
+        self.sel().map(|(a, b)| self.value[a..b].to_string())
+    }
+    fn delete_sel(&mut self) -> bool {
+        let Some((a, b)) = self.sel() else {
+            self.anchor = None;
+            return false;
+        };
+        self.value.replace_range(a..b, "");
+        self.caret = a;
+        self.anchor = None;
+        true
     }
     fn insert(&mut self, s: &str) {
+        self.delete_sel();
         let s: String = s.chars().filter(|c| !c.is_control()).collect();
         self.value.insert_str(self.caret, &s);
         self.caret += s.len();
     }
-    fn key(&mut self, vk: VIRTUAL_KEY) -> bool {
+    /// Editing keys. Ctrl+C / Ctrl+X put the text to copy in `copy`.
+    fn key(&mut self, vk: VIRTUAL_KEY, m: Mods, copy: &mut Option<String>) -> bool {
         let prev = |s: &str, i: usize| s[..i].char_indices().last().map(|(j, _)| j).unwrap_or(0);
         let next = |s: &str, i: usize| s[i..].chars().next().map(|c| i + c.len_utf8()).unwrap_or(i);
+        let word_prev = |s: &str, i: usize| {
+            let t = s[..i].trim_end_matches(|c: char| !c.is_alphanumeric());
+            t.trim_end_matches(|c: char| c.is_alphanumeric()).len()
+        };
+        let word_next = |s: &str, i: usize| {
+            let rest = &s[i..];
+            let t = rest.trim_start_matches(|c: char| c.is_alphanumeric());
+            let t = t.trim_start_matches(|c: char| !c.is_alphanumeric());
+            i + rest.len() - t.len()
+        };
+        if m.ctrl && !m.alt {
+            match vk.0 {
+                0x41 /* A */ => {
+                    self.select_all();
+                    return true;
+                }
+                0x43 /* C */ => {
+                    *copy = self.selected_text();
+                    return true;
+                }
+                0x58 /* X */ => {
+                    *copy = self.selected_text();
+                    self.delete_sel();
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        let target = match vk {
+            VK_LEFT if m.ctrl => Some(word_prev(&self.value, self.caret)),
+            VK_RIGHT if m.ctrl => Some(word_next(&self.value, self.caret)),
+            VK_LEFT => Some(match self.sel() {
+                Some((a, _)) if !m.shift => a,
+                _ => prev(&self.value, self.caret),
+            }),
+            VK_RIGHT => Some(match self.sel() {
+                Some((_, b)) if !m.shift => b,
+                _ => next(&self.value, self.caret),
+            }),
+            VK_HOME => Some(0),
+            VK_END => Some(self.value.len()),
+            _ => None,
+        };
+        if let Some(t) = target {
+            if m.shift {
+                self.anchor.get_or_insert(self.caret);
+            } else {
+                self.anchor = None;
+            }
+            self.caret = t;
+            return true;
+        }
         match vk {
+            VK_BACK | VK_DELETE if self.delete_sel() => {}
             VK_BACK if self.caret > 0 => {
-                let p = prev(&self.value, self.caret);
+                let p = if m.ctrl { word_prev(&self.value, self.caret) } else { prev(&self.value, self.caret) };
                 self.value.replace_range(p..self.caret, "");
                 self.caret = p;
             }
             VK_DELETE if self.caret < self.value.len() => {
-                let n = next(&self.value, self.caret);
+                let n = if m.ctrl { word_next(&self.value, self.caret) } else { next(&self.value, self.caret) };
                 self.value.replace_range(self.caret..n, "");
             }
-            VK_LEFT => self.caret = prev(&self.value, self.caret),
-            VK_RIGHT => self.caret = next(&self.value, self.caret),
-            VK_HOME => self.caret = 0,
-            VK_END => self.caret = self.value.len(),
             VK_BACK | VK_DELETE => {}
             _ => return false,
         }
         true
     }
+    fn u16_at(&self, byte: usize) -> usize {
+        self.value[..byte].encode_utf16().count()
+    }
     fn caret16(&self) -> usize {
-        self.value[..self.caret].encode_utf16().count()
+        self.u16_at(self.caret)
     }
     fn set_caret16(&mut self, i16: usize) {
         let mut n = 0;
@@ -259,6 +407,22 @@ impl Field {
         }
         self.caret = self.value.len();
     }
+    /// Paint the selection highlight for text drawn at `x`.
+    fn paint_sel(&self, cv: &Canvas, fmt: &windows::Win32::Graphics::DirectWrite::IDWriteTextFormat, x: f32, y: f32, h: f32) {
+        if let Some((a, b)) = self.sel() {
+            let x0 = x + gfx::caret_x(&self.value, fmt, self.u16_at(a));
+            let x1 = x + gfx::caret_x(&self.value, fmt, self.u16_at(b));
+            cv.fill(R::new(x0, y, x1 - x0, h), C::rgb(SELECTION));
+        }
+    }
+}
+
+/// Which text field a mouse drag is selecting in.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum FieldTarget {
+    Settings(usize),
+    Rename,
+    Query,
 }
 
 struct Form {
@@ -338,6 +502,11 @@ struct Ui {
     high_surrogate: Option<u16>,
     selecting: bool,
     sb_drag: Option<f32>,
+    tab_drag: Option<TabDrag>,
+    ctx: Option<Ctx>,
+    /// Inline rename of a tab: (tab index, edit field).
+    rename: Option<(usize, Field)>,
+    field_drag: Option<FieldTarget>,
     mouse_btn: Option<u8>,
     last_click: (Instant, f32, f32),
     canvas: Option<Canvas>,
@@ -367,6 +536,10 @@ impl Default for Ui {
             high_surrogate: None,
             selecting: false,
             sb_drag: None,
+            tab_drag: None,
+            ctx: None,
+            rename: None,
+            field_drag: None,
             mouse_btn: None,
             last_click: (Instant::now(), -100.0, -100.0),
             canvas: None,
@@ -485,6 +658,9 @@ pub fn show() {
         position(h, true);
     }
     VISIBLE.store(true, Ordering::SeqCst);
+    // Show cloaked and paint the first frame before DWM composes the window, otherwise
+    // its blank (white) surface flashes until the first Direct2D paint lands.
+    cloak(h, true);
     unsafe {
         let _ = ShowWindow(h, SW_SHOW);
         if !SetForegroundWindow(h).as_bool() {
@@ -507,7 +683,32 @@ pub fn show() {
             u.toast(format!("Caret {v} is available. Right-click the bubble or open Settings to update."));
         }
     });
-    invalidate();
+    unsafe {
+        let _ = InvalidateRect(Some(h), None, false);
+        let _ = UpdateWindow(h);
+        // Wait for DWM to pick up the painted frame before revealing the window.
+        let _ = DwmFlush();
+    }
+    cloak(h, false);
+}
+
+/// Solid brush in the panel background colour (COLORREF is 0x00BBGGRR).
+fn bg_brush() -> HBRUSH {
+    static BRUSH: AtomicIsize = AtomicIsize::new(0);
+    let mut b = BRUSH.load(Ordering::SeqCst);
+    if b == 0 {
+        let rgb = ((BG & 0xff) << 16) | (BG & 0xff00) | (BG >> 16);
+        b = unsafe { CreateSolidBrush(COLORREF(rgb)) }.0 as isize;
+        BRUSH.store(b, Ordering::SeqCst);
+    }
+    HBRUSH(b as _)
+}
+
+fn cloak(h: HWND, on: bool) {
+    let v: i32 = on as i32;
+    unsafe {
+        let _ = DwmSetWindowAttribute(h, DWMWA_CLOAK, &v as *const i32 as *const _, 4);
+    }
 }
 
 pub fn hide() {
@@ -564,6 +765,7 @@ fn create_window() -> Option<HWND> {
                 hInstance: hinstance,
                 hCursor: LoadCursorW(None, IDC_ARROW).ok()?,
                 hIcon: LoadIconW(Some(hinstance), PCWSTR(32512 as _)).unwrap_or_default(),
+                hbrBackground: bg_brush(),
                 lpszClassName: CLASS,
                 ..Default::default()
             };
@@ -588,6 +790,9 @@ fn create_window() -> Option<HWND> {
         // Keep the DWM shadow (and Windows 11 rounded corners) on a frameless window.
         let m = MARGINS { cxLeftWidth: 1, cxRightWidth: 1, cyTopHeight: 1, cyBottomHeight: 1 };
         let _ = DwmExtendFrameIntoClientArea(hwnd, &m);
+        // No show/hide fade: it would animate the window before its first frame is painted.
+        let off: i32 = 1;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &off as *const i32 as *const _, 4);
         HWND_PANEL.store(hwnd.0 as isize, Ordering::SeqCst);
         let dpi = GetDpiForWindow(hwnd).max(96);
         run_ui(|u| {
@@ -663,10 +868,13 @@ fn shell_picker(x: i32, y: i32) {
             1 => None,
             n => profiles.get(n as usize - 2).map(|p| p.id.clone()),
         };
+        // Apply right away: new tabs should use it without having to press Save.
+        store().update(|s| s.default_profile = pick.clone());
         run_ui(|u| {
             if let Some(Tab::Settings(f)) = u.tabs.get_mut(u.active) {
                 f.profile = pick;
             }
+            u.toast("Default shell updated".to_string());
         });
     }
 }
@@ -945,10 +1153,51 @@ impl Ui {
         let (rows, cols) = self.grid_size();
         match sessions().create(&p, rows, cols, s.scrollback.min(100_000)) {
             Ok(sess) => {
-                self.tabs.push(Tab::Term(TermTab { s: sess, scroll: 0, last_total: 0, sel: None }));
+                self.tabs.push(Tab::Term(TermTab::new(sess)));
                 self.activate(self.tabs.len() - 1);
             }
             Err(e) => self.toast(e),
+        }
+    }
+
+    /// Open a new tab with the same shell (and name/colour) right after tab `i`.
+    fn duplicate_tab(&mut self, i: usize) {
+        let Some(Tab::Term(src)) = self.tabs.get(i) else { return };
+        let (pid, name, color) = (src.s.profile_id.clone(), src.name.clone(), src.color);
+        let s = store().get();
+        let Some(p) = profiles::find(&s, Some(&pid)) else {
+            self.toast("No shell profiles found");
+            return;
+        };
+        let (rows, cols) = self.grid_size();
+        match sessions().create(&p, rows, cols, s.scrollback.min(100_000)) {
+            Ok(sess) => {
+                let mut t = TermTab::new(sess);
+                t.name = name;
+                t.color = color;
+                self.tabs.insert(i + 1, Tab::Term(t));
+                self.activate(i + 1);
+            }
+            Err(e) => self.toast(e),
+        }
+    }
+
+    fn start_rename(&mut self, i: usize) {
+        if let Some(Tab::Term(t)) = self.tabs.get(i) {
+            let mut f = Field::new("", t.title());
+            f.select_all();
+            self.rename = Some((i, f));
+            self.blink_on = true;
+        }
+    }
+
+    /// Apply the inline rename; an empty name goes back to the shell's own title.
+    fn commit_rename(&mut self) {
+        if let Some((i, f)) = self.rename.take() {
+            if let Some(Tab::Term(t)) = self.tabs.get_mut(i) {
+                let v = f.value.trim();
+                t.name = (!v.is_empty()).then(|| v.to_string());
+            }
         }
     }
 
@@ -981,6 +1230,8 @@ impl Ui {
         if i >= self.tabs.len() {
             return;
         }
+        self.ctx = None;
+        self.rename = None;
         if let Tab::Term(t) = &self.tabs[i] {
             sessions().close(t.s.id);
         }
@@ -1011,6 +1262,10 @@ impl Ui {
     fn paste(&mut self) {
         let Some(h) = self.hwnd else { return };
         let Some(text) = clipboard_get(h) else { return };
+        if let Some((_, f)) = &mut self.rename {
+            f.insert(text.lines().next().unwrap_or(""));
+            return;
+        }
         if self.menu.is_some() {
             if let Some(m) = &mut self.menu {
                 m.query.insert(&text);
@@ -1046,15 +1301,18 @@ impl Ui {
         true
     }
 
-    fn menu_entries(&mut self) -> Vec<(String, &'static str, Option<&'static str>, Option<String>)> {
+    fn menu_entries(&mut self) -> Vec<(String, &'static str, Option<&'static str>, Option<String>, Option<String>)> {
         let default = store().get().default_profile;
         let q = self.menu.as_ref().map(|m| m.query.value.trim().to_lowercase()).unwrap_or_default();
         let mut v: Vec<_> = self
             .profiles()
             .iter()
-            .map(|p| (p.name.clone(), kind_icon(&p.kind), (Some(&p.id) == default.as_ref()).then_some("default"), Some(p.id.clone())))
+            .map(|p| {
+                let hint = (Some(&p.id) == default.as_ref()).then_some("default");
+                (p.name.clone(), kind_icon(&p.kind), hint, Some(p.id.clone()), p.icon.clone())
+            })
             .collect();
-        v.push(("Settings".into(), kind_icon("settings"), None, None));
+        v.push(("Settings".into(), kind_icon("settings"), None, None, None));
         if !q.is_empty() {
             v.retain(|e| e.0.to_lowercase().contains(&q));
         }
@@ -1147,6 +1405,7 @@ impl Ui {
             }
         }
         self.paint_menu(&cv);
+        self.paint_ctx(&cv);
         self.paint_toast(&cv);
         // #app border
         cv.stroke_round(R::new(0.0, 0.0, size.0, size.1), 0.0, C::rgb(BORDER), 1.0);
@@ -1166,31 +1425,86 @@ impl Ui {
         let mut x = 1.0 + 6.0;
         // Space for the tabs: everything minus the three buttons and gaps.
         let avail = (w - 2.0 - 12.0 - 28.0 * 3.0 - 4.0 * 3.0).max(60.0);
-        let titles: Vec<(String, &str, bool)> = self
+        let titles: Vec<(String, &str, bool, Option<String>)> = self
             .tabs
             .iter()
             .map(|t| match t {
-                Tab::Term(t) => (t.s.title(), kind_icon(&t.s.kind), !t.s.alive()),
-                Tab::Settings(_) => ("Settings".to_string(), kind_icon("settings"), false),
+                Tab::Term(t) => (t.title(), kind_icon(&t.s.kind), !t.s.alive(), t.s.icon.clone()),
+                Tab::Settings(_) => ("Settings".to_string(), kind_icon("settings"), false, None),
             })
             .collect();
-        let natural: Vec<f32> = titles.iter().map(|(t, _, _)| (60.0 + gfx::measure(t, &ui13).ceil()).min(200.0)).collect();
+        let renaming = self.rename.as_ref().map(|(i, f)| (*i, f.value.clone(), f.caret16()));
+        let natural: Vec<f32> = titles
+            .iter()
+            .enumerate()
+            .map(|(i, (t, ..))| match &renaming {
+                Some((ri, v, _)) if *ri == i => (60.0 + gfx::measure(v, &ui13).ceil() + 16.0).clamp(160.0, 260.0),
+                _ => (60.0 + gfx::measure(t, &ui13).ceil()).min(200.0),
+            })
+            .collect();
         let total: f32 = natural.iter().sum::<f32>() + 4.0 * natural.len().saturating_sub(1) as f32;
         let shrink = if total > avail { avail / total } else { 1.0 };
-        for (i, (title, icon, dead)) in titles.iter().enumerate() {
+        let mut slots = Vec::with_capacity(titles.len());
+        for i in 0..titles.len() {
             let tw = cv.snap((natural[i] * shrink).max(44.0));
             let r = R::new(cv.snap(x), y, tw, 28.0);
+            slots.push(r);
+            x = r.right() + 4.0;
+        }
+        let tabs_end = x;
+        // The dragged tab follows the mouse and is painted on top of the others.
+        let dragged = self.tab_drag.filter(|d| d.moved && d.idx < titles.len());
+        let mut order: Vec<usize> = (0..titles.len()).filter(|&i| Some(i) != dragged.map(|d| d.idx)).collect();
+        order.extend(dragged.map(|d| d.idx));
+        for i in order {
+            let (title, icon, dead, exe) = &titles[i];
+            let slot = slots[i];
+            let mut r = slot;
+            if let Some(d) = dragged.filter(|d| d.idx == i) {
+                let max_x = (tabs_end - 4.0 - r.w).max(slots[0].x);
+                r.x = cv.snap((self.mouse.0 - d.grab).clamp(slots[0].x, max_x));
+            }
             let close = R::new(r.right() - 4.0 - 20.0, r.y + 4.0, 20.0, 20.0);
             let active = i == self.active;
-            let hover = matches!(self.hover, Hit::Tab(j) | Hit::TabClose(j) if j == i);
+            let hover = dragged.is_none() && matches!(self.hover, Hit::Tab(j) | Hit::TabClose(j) if j == i);
             if active {
                 cv.round(r, 6.0, C::rgb(SURFACE2));
             } else if hover {
                 cv.round(r, 6.0, C::rgb(SURFACE));
             }
+            let color = match &self.tabs[i] {
+                Tab::Term(t) => t.color,
+                _ => None,
+            };
+            if let Some(c) = color {
+                cv.round(r, 6.0, C(c, if active { 0.20 } else if hover { 0.16 } else { 0.10 }));
+                cv.round(R::new(r.x + 8.0, r.bottom() - 2.5, r.w - 16.0, 2.0), 1.0, C::rgb(c));
+            }
             let fg = if active || hover { TEXT } else { MUTED };
-            cv.text(icon, &icon_fmt, R::new(r.x + 10.0, r.y, 14.0, 28.0), C::rgb(ACCENT));
+            let ir = R::new(r.x + 9.0, r.y + 6.0, 16.0, 16.0);
+            if !exe.as_deref().is_some_and(|p| cv.icon(p, ir)) {
+                cv.text(icon, &icon_fmt, R::new(r.x + 10.0, r.y, 14.0, 28.0), C::rgb(ACCENT));
+            }
             let tr = R::new(r.x + 30.0, r.y, (close.x - 6.0 - r.x - 30.0).max(0.0), 28.0);
+            if let Some((_, v, caret)) = renaming.as_ref().filter(|(ri, ..)| *ri == i) {
+                let fr = R::new(tr.x - 4.0, r.y + 4.0, (r.right() - 6.0 - (tr.x - 4.0)).max(0.0), 20.0);
+                cv.round(fr, 4.0, C::rgb(BG));
+                cv.stroke_round(fr, 4.0, C::rgb(ACCENT), 1.0);
+                let text_r = R::new(fr.x + 4.0, r.y, fr.w - 8.0, 28.0);
+                cv.clip(fr);
+                if let Some((_, f)) = &self.rename {
+                    f.paint_sel(cv, &ui13, text_r.x, r.y + 6.0, 16.0);
+                }
+                cv.text(v, &ui13, text_r, C::rgb(TEXT));
+                if self.blink_on {
+                    let cx = text_r.x + gfx::caret_x(v, &ui13, *caret);
+                    cv.fill(R::new(cv.snap(cx), r.y + 7.0, 1.0, 14.0), C::rgb(TEXT));
+                }
+                cv.unclip();
+                self.hits.push((Hit::Tab(i), slot));
+                self.hits.push((Hit::Rename, fr));
+                continue;
+            }
             if *dead {
                 cv.text(title, &ui13, tr, C(fg, 0.6));
                 let lw = gfx::measure(title, &ui13).min(tr.w);
@@ -1205,10 +1519,12 @@ impl Ui {
                 }
                 cv.text("×", &close_fmt, close.inset(0.0, -2.0), C::rgb(if ch { TEXT } else { MUTED }));
             }
-            self.hits.push((Hit::Tab(i), r));
-            self.hits.push((Hit::TabClose(i), close));
-            x = r.right() + 4.0;
+            self.hits.push((Hit::Tab(i), slot));
+            if dragged.is_none() {
+                self.hits.push((Hit::TabClose(i), close));
+            }
         }
+        x = tabs_end;
         // "+" and the launcher chevron right after the tabs.
         let btn = |cv: &Canvas, ui: &mut Ui, x: f32, hit: Hit| -> R {
             let r = R::new(cv.snap(x), y, 28.0, 28.0);
@@ -1448,6 +1764,9 @@ impl Ui {
             input_box(cv, r, focused);
             let tr = R::new(r.x + 8.0, r.y, r.w - 16.0, r.h);
             cv.clip(tr);
+            if focused {
+                fld.paint_sel(cv, &ui13, tr.x, r.y + 6.0, 18.0);
+            }
             cv.text(&fld.value, &ui13, R::new(tr.x, tr.y, 4000.0, tr.h), C::rgb(TEXT));
             if focused && blink_on {
                 let cx = tr.x + gfx::caret_x(&fld.value, &ui13, fld.caret16());
@@ -1572,6 +1891,79 @@ impl Ui {
         }
     }
 
+    fn paint_ctx(&mut self, cv: &Canvas) {
+        let Some(ctx) = self.ctx else { return };
+        let Some(tab) = self.tabs.get(ctx.tab) else {
+            self.ctx = None;
+            return;
+        };
+        let (is_term, cur_color) = match tab {
+            Tab::Term(t) => (true, t.color),
+            _ => (false, None),
+        };
+        let (w, h) = self.size;
+        const ITEM: f32 = 30.0;
+        const SW: f32 = 22.0; // swatch cell
+        let mw = 8.0 * 2.0 + SW * TAB_COLORS.len() as f32;
+        let mh = if is_term { 6.0 + ITEM * 2.0 + 9.0 + 18.0 + SW + 9.0 + ITEM + 6.0 } else { 6.0 + ITEM + 6.0 };
+        let x = cv.snap(ctx.x.min(w - mw - 4.0).max(4.0));
+        let y = cv.snap(ctx.y.min(h - mh - 4.0).max(4.0));
+        let r = R::new(x, y, mw, mh);
+        for i in 0..6 {
+            let s = 3.0 * (i + 1) as f32;
+            cv.round(R::new(r.x - s + 3.0, r.y + 8.0 - s + 3.0, r.w + 2.0 * s - 6.0, r.h + 2.0 * s - 6.0), 8.0 + s, C(0, 0.07));
+        }
+        cv.round(r, 8.0, C::rgb(SURFACE));
+        cv.stroke_round(r, 8.0, C::rgb(BORDER), 1.0);
+        let ui13 = gfx::ui(13.0);
+        let hint_fmt = gfx::format("Segoe UI", 11.0, false, Align::Right);
+        let mut hits = vec![(Hit::CtxBox, r)];
+        let hover = self.hover;
+        let mut cy = r.y + 6.0;
+        let item = |cv: &Canvas, hits: &mut Vec<(Hit, R)>, cy: &mut f32, id: u8, label: &str, hint: &str| {
+            let ir = R::new(r.x + 6.0, *cy, r.w - 12.0, ITEM);
+            if hover == Hit::CtxItem(id) {
+                cv.round(ir, 5.0, C::rgb(SURFACE2));
+            }
+            cv.text(label, &ui13, R::new(ir.x + 10.0, ir.y, ir.w - 20.0, ITEM), C::rgb(TEXT));
+            if !hint.is_empty() {
+                cv.text(hint, &hint_fmt, R::new(ir.x, ir.y, ir.w - 10.0, ITEM), C::rgb(MUTED));
+            }
+            hits.push((Hit::CtxItem(id), ir));
+            *cy += ITEM;
+        };
+        if is_term {
+            item(cv, &mut hits, &mut cy, CTX_RENAME, "Rename", "");
+            item(cv, &mut hits, &mut cy, CTX_DUPLICATE, "Duplicate", "");
+            cv.fill(R::new(r.x + 10.0, cy + 4.0, r.w - 20.0, 1.0), C::rgb(BORDER));
+            cy += 9.0;
+            cv.text("Color", &gfx::ui(11.0), R::new(r.x + 16.0, cy, r.w - 32.0, 18.0), C::rgb(MUTED));
+            cy += 18.0;
+            for (i, c) in TAB_COLORS.iter().enumerate() {
+                let cell = R::new(r.x + 8.0 + i as f32 * SW, cy, SW, SW);
+                let dot = R::new(cell.x + 4.0, cell.y + 4.0, SW - 8.0, SW - 8.0);
+                let selected = *c == cur_color;
+                if selected || hover == Hit::CtxColor(i) {
+                    cv.stroke_round(cell.inset(1.0, 1.0), (SW - 2.0) / 2.0, C::rgb(if selected { TEXT } else { MUTED }), 1.5);
+                }
+                match c {
+                    Some(c) => cv.round(dot, dot.w / 2.0, C::rgb(*c)),
+                    None => {
+                        // "No colour": an outlined dot with a slash.
+                        cv.stroke_round(dot, dot.w / 2.0, C::rgb(MUTED), 1.2);
+                        cv.line(dot.x + 3.0, dot.bottom() - 3.0, dot.right() - 3.0, dot.y + 3.0, C::rgb(MUTED), 1.2, true);
+                    }
+                }
+                hits.push((Hit::CtxColor(i), cell));
+            }
+            cy += SW + 4.0;
+            cv.fill(R::new(r.x + 10.0, cy, r.w - 20.0, 1.0), C::rgb(BORDER));
+            cy += 5.0;
+        }
+        item(cv, &mut hits, &mut cy, CTX_CLOSE, "Close tab", "Ctrl+Shift+W");
+        self.hits.extend(hits);
+    }
+
     fn paint_menu(&mut self, cv: &Canvas) {
         if self.menu.is_none() {
             return;
@@ -1604,20 +1996,21 @@ impl Ui {
         if menu.query.value.is_empty() {
             cv.text("Search shells…", &ui13, tr, C::rgb(MUTED));
         } else {
+            menu.query.paint_sel(cv, &ui13, tr.x, sr.y + 8.0, 18.0);
             cv.text(&menu.query.value, &ui13, tr, C::rgb(TEXT));
         }
         if blink_on {
             let cx = tr.x + gfx::caret_x(&menu.query.value, &ui13, menu.query.caret16());
             cv.fill(R::new(cv.snap(cx), sr.y + 9.0, 1.0, 16.0), C::rgb(TEXT));
         }
-        let mut hits = vec![(Hit::MenuBox, r)];
+        let mut hits = vec![(Hit::MenuBox, r), (Hit::MenuQuery, sr)];
         let mut y = sr.bottom() + 6.0;
         cv.clip(R::new(r.x, y, r.w, r.bottom() - 8.0 - y));
         if entries.is_empty() {
             cv.text("No matches", &ui13, R::new(r.x + 18.0, y, r.w - 36.0, 38.0), C::rgb(MUTED));
         }
         let icon_fmt = gfx::format("Segoe UI Symbol", 13.0, false, Align::Center);
-        for (i, (label, icon, hint, _)) in entries.iter().enumerate() {
+        for (i, (label, icon, hint, _, exe)) in entries.iter().enumerate() {
             if sep && i == n_profiles {
                 cv.fill(R::new(r.x + 12.0, y + 6.0, r.w - 24.0, 1.0), C::rgb(BORDER));
                 y += 13.0;
@@ -1626,7 +2019,10 @@ impl Ui {
             if i == menu.sel || hover == Hit::MenuItem(i) {
                 cv.round(ir, 6.0, C::rgb(SURFACE2));
             }
-            cv.text(icon, &icon_fmt, R::new(ir.x + 10.0, ir.y, 16.0, 32.0), C::rgb(ACCENT));
+            let er = R::new(ir.x + 10.0, ir.y + 8.0, 16.0, 16.0);
+            if !exe.as_deref().is_some_and(|p| cv.icon(p, er)) {
+                cv.text(icon, &icon_fmt, R::new(ir.x + 10.0, ir.y, 16.0, 32.0), C::rgb(ACCENT));
+            }
             cv.text(label, &ui13, R::new(ir.x + 36.0, ir.y, ir.w - 90.0, 32.0), C::rgb(TEXT));
             if let Some(hint) = hint {
                 cv.text(hint, &gfx::format("Segoe UI", 11.0, false, Align::Right), R::new(ir.x, ir.y, ir.w - 10.0, 32.0), C::rgb(MUTED));
@@ -1652,9 +2048,18 @@ impl Ui {
     // ---- input ---------------------------------------------------------------------
 
     fn hit_at(&self, x: f32, y: f32) -> Hit {
+        // Tab context menu is the topmost overlay.
+        if self.ctx.is_some() {
+            if let Some((h, _)) = self.hits.iter().rev().find(|(h, r)| matches!(h, Hit::CtxItem(_) | Hit::CtxColor(_)) && r.contains(x, y)) {
+                return *h;
+            }
+            if let Some((h, _)) = self.hits.iter().find(|(h, r)| *h == Hit::CtxBox && r.contains(x, y)) {
+                return *h;
+            }
+        }
         // Menu overlay first (it is drawn on top).
         if self.menu.is_some() {
-            if let Some((h, _)) = self.hits.iter().rev().find(|(h, r)| matches!(h, Hit::MenuItem(_)) && r.contains(x, y)) {
+            if let Some((h, _)) = self.hits.iter().rev().find(|(h, r)| matches!(h, Hit::MenuItem(_) | Hit::MenuQuery) && r.contains(x, y)) {
                 return *h;
             }
             if let Some((h, _)) = self.hits.iter().find(|(h, r)| *h == Hit::MenuBox && r.contains(x, y)) {
@@ -1664,7 +2069,7 @@ impl Ui {
         self.hits
             .iter()
             .rev()
-            .find(|(h, r)| !matches!(h, Hit::MenuItem(_) | Hit::MenuBox) && r.contains(x, y))
+            .find(|(h, r)| !matches!(h, Hit::MenuItem(_) | Hit::MenuBox | Hit::MenuQuery | Hit::CtxBox | Hit::CtxItem(_) | Hit::CtxColor(_)) && r.contains(x, y))
             .map(|(h, _)| *h)
             .unwrap_or_default()
     }
@@ -1745,9 +2150,78 @@ impl Ui {
         }
     }
 
+    fn field_mut(&mut self, t: FieldTarget) -> Option<&mut Field> {
+        match t {
+            FieldTarget::Settings(i) => match self.tabs.get_mut(self.active) {
+                Some(Tab::Settings(f)) => f.fields.get_mut(i),
+                _ => None,
+            },
+            FieldTarget::Rename => self.rename.as_mut().map(|(_, f)| f),
+            FieldTarget::Query => self.menu.as_mut().map(|m| &mut m.query),
+        }
+    }
+
+    /// Left edge of a field's text, from the last paint.
+    fn field_origin(&self, t: FieldTarget) -> f32 {
+        let (hit, pad) = match t {
+            FieldTarget::Settings(i) => (Hit::Field(i), 8.0),
+            FieldTarget::Rename => (Hit::Rename, 4.0),
+            FieldTarget::Query => (Hit::MenuQuery, 10.0),
+        };
+        self.hits.iter().find(|(h, _)| *h == hit).map(|(_, r)| r.x + pad).unwrap_or(0.0)
+    }
+
+    /// Click in a text field: place the caret (Shift extends), double-click selects a word,
+    /// and dragging selects.
+    fn field_click(&mut self, t: FieldTarget, x: f32, y: f32) {
+        let ui13 = gfx::ui(13.0);
+        let ox = self.field_origin(t);
+        let now = Instant::now();
+        let (t0, lx, ly) = self.last_click;
+        let dbl = now.duration_since(t0).as_millis() < unsafe { GetDoubleClickTime() } as u128
+            && (x - lx).abs() < 4.0
+            && (y - ly).abs() < 4.0;
+        self.last_click = (now, x, y);
+        self.blink_on = true;
+        let shift = Mods::now().shift;
+        let Some(f) = self.field_mut(t) else { return };
+        let idx = gfx::hit_index(&f.value, &ui13, x - ox);
+        let old = f.caret;
+        f.set_caret16(idx);
+        if dbl {
+            f.select_word();
+            return;
+        }
+        if shift {
+            f.anchor.get_or_insert(old);
+        } else {
+            f.anchor = Some(f.caret);
+        }
+        self.field_drag = Some(t);
+        self.acts.push(Act::Capture(true));
+    }
+
+    fn copy_text(&self, text: Option<String>) {
+        if let (Some(h), Some(t)) = (self.hwnd, text) {
+            clipboard_set(h, &t);
+        }
+    }
+
     fn on_mouse_down(&mut self, button: u8, x: f32, y: f32) {
         let hit = self.hit_at(x, y);
-        if self.menu.is_some() && !matches!(hit, Hit::MenuItem(_) | Hit::MenuBox | Hit::MenuBtn) {
+        if self.ctx.is_some() && !matches!(hit, Hit::CtxBox | Hit::CtxItem(_) | Hit::CtxColor(_)) {
+            self.ctx = None;
+        }
+        if self.rename.is_some() {
+            if hit == Hit::Rename {
+                if button == 0 {
+                    self.field_click(FieldTarget::Rename, x, y);
+                }
+                return;
+            }
+            self.commit_rename();
+        }
+        if self.menu.is_some() && !matches!(hit, Hit::MenuItem(_) | Hit::MenuBox | Hit::MenuQuery | Hit::MenuBtn) {
             self.menu = None;
         }
         if let Some(Tab::Settings(f)) = self.tabs.get_mut(self.active) {
@@ -1757,7 +2231,12 @@ impl Ui {
         }
         let mods = Mods::now();
         match (button, hit) {
-            (0, Hit::Tab(i)) => self.activate(i),
+            (0, Hit::Tab(i)) => {
+                self.activate(i);
+                let left = self.hits.iter().find(|(h, _)| *h == Hit::Tab(i)).map(|(_, r)| r.x).unwrap_or(x);
+                self.tab_drag = Some(TabDrag { idx: i, start_x: x, grab: x - left, moved: false });
+                self.acts.push(Act::Capture(true));
+            }
             (1, Hit::Tab(i)) => self.close_tab(i),
             (0, Hit::Scrollbar) => {
                 self.sb_drag = Some(y);
@@ -1801,20 +2280,30 @@ impl Ui {
                 self.acts.push(Act::Capture(true));
             }
             (0, Hit::Field(i)) => {
-                let ui13 = gfx::ui(13.0);
-                let r = self.hits.iter().find(|(h, _)| *h == Hit::Field(i)).map(|(_, r)| *r).unwrap_or_default();
                 if let Some(Tab::Settings(f)) = self.tabs.get_mut(self.active) {
+                    if f.focus != Some(i) {
+                        if let Some(old) = f.focus.and_then(|o| f.fields.get_mut(o)) {
+                            old.anchor = None;
+                        }
+                    }
                     f.focus = Some(i);
-                    let idx = gfx::hit_index(&f.fields[i].value, &ui13, x - r.x - 8.0);
-                    f.fields[i].set_caret16(idx);
                 }
-                self.blink_on = true;
+                self.field_click(FieldTarget::Settings(i), x, y);
             }
+            (0, Hit::MenuQuery) => self.field_click(FieldTarget::Query, x, y),
             _ => {}
         }
     }
 
     fn on_mouse_up(&mut self, button: u8, x: f32, y: f32) {
+        if button == 0 && self.field_drag.take().is_some() {
+            self.acts.push(Act::Capture(false));
+            return;
+        }
+        if button == 0 && self.tab_drag.take().is_some() {
+            self.acts.push(Act::Capture(false));
+            return;
+        }
         let hit = self.hit_at(x, y);
         if self.sb_drag.take().is_some() {
             self.acts.push(Act::Capture(false));
@@ -1835,7 +2324,34 @@ impl Ui {
             self.acts.push(Act::Capture(false));
             return;
         }
+        if let Some(ctx) = self.ctx {
+            match (button, hit) {
+                (0, Hit::CtxItem(id)) => {
+                    self.ctx = None;
+                    match id {
+                        CTX_RENAME => {
+                            self.activate(ctx.tab);
+                            self.start_rename(ctx.tab);
+                        }
+                        CTX_DUPLICATE => self.duplicate_tab(ctx.tab),
+                        _ => self.close_tab(ctx.tab),
+                    }
+                }
+                (0, Hit::CtxColor(c)) => {
+                    self.ctx = None;
+                    if let Some(Tab::Term(t)) = self.tabs.get_mut(ctx.tab) {
+                        t.color = TAB_COLORS[c];
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         match (button, hit) {
+            (2, Hit::Tab(i)) | (2, Hit::TabClose(i)) => {
+                self.menu = None;
+                self.ctx = Some(Ctx { tab: i, x, y });
+            }
             (0, Hit::TabClose(i)) => self.close_tab(i),
             (0, Hit::New) => self.new_terminal(None),
             (0, Hit::MenuBtn) => self.toggle_menu(),
@@ -1899,6 +2415,63 @@ impl Ui {
             self.scroll_to_y(y);
             return true;
         }
+        if let Some(t) = self.field_drag {
+            let ui13 = gfx::ui(13.0);
+            let ox = self.field_origin(t);
+            if let Some(f) = self.field_mut(t) {
+                let idx = gfx::hit_index(&f.value, &ui13, x - ox);
+                f.set_caret16(idx);
+            }
+            self.blink_on = true;
+            return true;
+        }
+        if let Some(mut d) = self.tab_drag {
+            if !d.moved && (x - d.start_x).abs() < 5.0 {
+                return repaint;
+            }
+            d.moved = true;
+            // Swap with a neighbour once the dragged tab's centre passes the neighbour's centre.
+            let slot = |ui: &Ui, i: usize| ui.hits.iter().find(|(h, _)| *h == Hit::Tab(i)).map(|(_, r)| *r);
+            if let Some(cur) = slot(self, d.idx) {
+                let centre = x - d.grab + cur.w / 2.0;
+                let target = if d.idx + 1 < self.tabs.len() && slot(self, d.idx + 1).is_some_and(|n| centre > n.x + n.w / 2.0) {
+                    Some(d.idx + 1)
+                } else if d.idx > 0 && slot(self, d.idx - 1).is_some_and(|p| centre < p.x + p.w / 2.0) {
+                    Some(d.idx - 1)
+                } else {
+                    None
+                };
+                if let Some(t) = target {
+                    self.tabs.swap(d.idx, t);
+                    if self.active == d.idx {
+                        self.active = t;
+                    } else if self.active == t {
+                        self.active = d.idx;
+                    }
+                    // Keep slot hit-rects in step until the next paint refreshes them.
+                    let (a, b) = (slot(self, d.idx), slot(self, t));
+                    if let (Some(a), Some(b)) = (a, b) {
+                        let (l, rr) = if a.x < b.x { (a, b) } else { (b, a) };
+                        let gap = rr.x - l.right();
+                        let (first, second) = if t > d.idx { (d.idx, t) } else { (t, d.idx) };
+                        // After the swap, index `first` holds the tab that was at `second`.
+                        let w_first = if first == d.idx { b.w } else { a.w };
+                        let new_first = R::new(l.x, l.y, w_first, l.h);
+                        let new_second = R::new(l.x + w_first + gap, l.y, rr.right() - (l.x + w_first + gap), l.h);
+                        for (h, r) in self.hits.iter_mut() {
+                            if *h == Hit::Tab(first) {
+                                *r = new_first;
+                            } else if *h == Hit::Tab(second) {
+                                *r = new_second;
+                            }
+                        }
+                    }
+                    d.idx = t;
+                }
+            }
+            self.tab_drag = Some(d);
+            return true;
+        }
         if self.selecting {
             // Drag past the top/bottom edge scrolls.
             let area = self.term_area;
@@ -1933,7 +2506,7 @@ impl Ui {
 
     fn on_wheel(&mut self, delta: i32, x: f32, y: f32) {
         let notches = delta as f32 / 120.0;
-        if self.menu.is_some() {
+        if self.menu.is_some() || self.ctx.is_some() {
             return;
         }
         let is_term = matches!(self.tabs.get(self.active), Some(Tab::Term(_)));
@@ -1992,6 +2565,29 @@ impl Ui {
 
     fn on_key_inner(&mut self, vk: VIRTUAL_KEY, m: Mods) -> bool {
         let letter = |c: u8| vk.0 == c as u16;
+        if self.ctx.is_some() {
+            if vk == VK_ESCAPE {
+                self.ctx = None;
+                return true;
+            }
+            self.ctx = None;
+        }
+        if let Some((_, f)) = &mut self.rename {
+            match vk {
+                VK_RETURN => self.commit_rename(),
+                VK_ESCAPE => self.rename = None,
+                _ if m.ctrl && !m.alt && letter(b'V') => self.paste(),
+                _ => {
+                    let mut copy = None;
+                    let handled = f.key(vk, m, &mut copy);
+                    self.copy_text(copy);
+                    if !handled && !m.ctrl && !m.alt {
+                        return false; // printable keys arrive as WM_CHAR
+                    }
+                }
+            }
+            return true;
+        }
         if m.ctrl && m.shift && !m.alt && letter(b'T') {
             self.new_terminal(None);
             return true;
@@ -2019,11 +2615,13 @@ impl Ui {
                     self.run_menu(i);
                 }
                 _ => {
-                    if menu.query.key(vk) {
+                    let mut copy = None;
+                    let handled = menu.query.key(vk, m, &mut copy);
+                    if handled && copy.is_none() {
                         menu.sel = 0;
-                        return true;
                     }
-                    return false; // printable keys arrive as WM_CHAR
+                    self.copy_text(copy);
+                    return handled; // printable keys arrive as WM_CHAR
                 }
             }
             return true;
@@ -2047,13 +2645,18 @@ impl Ui {
                         (Some(i), false) => (i + 1) % n,
                         (Some(i), true) => (i + n - 1) % n,
                     });
+                    for fld in f.fields.iter_mut() {
+                        fld.anchor = None;
+                    }
                     if let Some(i) = f.focus {
-                        f.fields[i].caret = f.fields[i].value.len();
+                        f.fields[i].select_all();
                     }
                     return true;
                 }
                 if let Some(i) = f.focus {
-                    if f.fields[i].key(vk) {
+                    let mut copy = None;
+                    if f.fields[i].key(vk, m, &mut copy) {
+                        self.copy_text(copy);
                         return true;
                     }
                 }
@@ -2112,6 +2715,12 @@ impl Ui {
             char::from_u32(unit as u32)
         };
         let Some(c) = c else { return };
+        if let Some((_, f)) = &mut self.rename {
+            if !c.is_control() {
+                f.insert(&c.to_string());
+            }
+            return;
+        }
         if let Some(menu) = &mut self.menu {
             if !c.is_control() {
                 menu.query.insert(&c.to_string());
@@ -2186,7 +2795,7 @@ impl Ui {
                 if (lp.0 & 0xffff) as u32 == HTCLIENT {
                     let cur = match self.hover {
                         Hit::Term if self.mouse_mode().is_none() || Mods::now().shift => IDC_IBEAM,
-                        Hit::Field(_) => IDC_IBEAM,
+                        Hit::Field(_) | Hit::Rename => IDC_IBEAM,
                         _ => IDC_ARROW,
                     };
                     unsafe {
@@ -2333,6 +2942,8 @@ impl Ui {
             WM_CAPTURECHANGED => {
                 self.selecting = false;
                 self.sb_drag = None;
+                self.tab_drag = None;
+                self.field_drag = None;
                 Some(LRESULT(0))
             }
             WM_CLOSE => {
@@ -2344,6 +2955,8 @@ impl Ui {
                 self.canvas = None;
                 self.hwnd = None;
                 self.menu = None;
+                self.ctx = None;
+                self.rename = None;
                 self.focused = false;
                 Some(LRESULT(0))
             }
@@ -2357,7 +2970,13 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         // Frameless: the whole window is client area (DWM still draws the shadow).
         WM_NCCALCSIZE if wp.0 != 0 => return LRESULT(0),
         WM_NCLBUTTONDBLCLK if wp.0 == HTCAPTION as usize => return LRESULT(0), // no maximize
-        WM_ERASEBKGND => return LRESULT(1),
+        // Fill with the background colour so any area Direct2D hasn't painted yet is dark, not white.
+        WM_ERASEBKGND => {
+            let mut rc = RECT::default();
+            let _ = GetClientRect(h, &mut rc);
+            FillRect(HDC(wp.0 as _), &rc, bg_brush());
+            return LRESULT(1);
+        }
         // Never let Windows paint the (hidden) frame over our content when activation changes.
         WM_NCPAINT => return LRESULT(0),
         WM_NCACTIVATE => return DefWindowProcW(h, msg, wp, LPARAM(-1)),
@@ -2376,3 +2995,4 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         None => DefWindowProcW(h, msg, wp, lp),
     }
 }
+

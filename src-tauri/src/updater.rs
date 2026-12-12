@@ -127,6 +127,13 @@ pub fn install(_app: &AppHandle) {
             return;
         }
         let Some(u) = s.update.clone() else { return };
+        // A dev build would run the real installer and overwrite the installed Caret.
+        if dev_locked() {
+            s.status = Status::Error("Installing is disabled in dev builds (set CARET_UPDATE_URL to test).".into());
+            drop(s);
+            crate::panel::notify();
+            return;
+        }
         s.status = Status::Downloading(0, None);
         u
     };
@@ -164,6 +171,9 @@ fn updater(app: &AppHandle) -> tauri_plugin_updater::Result<tauri_plugin_updater
 
 /// Background checks: shortly after startup, then daily.
 pub fn start_auto(app: &AppHandle) {
+    if dev_locked() {
+        return;
+    }
     let app = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(20));
@@ -174,6 +184,11 @@ pub fn start_auto(app: &AppHandle) {
             std::thread::sleep(Duration::from_secs(24 * 3600));
         }
     });
+}
+
+/// Debug builds never auto-check or install from the real release feed.
+fn dev_locked() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("CARET_UPDATE_URL").is_none()
 }
 
 fn short_error(e: &str) -> String {
