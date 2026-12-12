@@ -199,28 +199,29 @@ fn over(dst: &mut Rgba, c: (f32, f32, f32), a: f32) {
     *dst = Rgba(mix(c.0, dst.0), mix(c.1, dst.1), mix(c.2, dst.2), out_a);
 }
 
-fn seg_dist(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
-    let (dx, dy) = (bx - ax, by - ay);
-    let t = (((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
-    ((px - ax - t * dx).powi(2) + (py - ay - t * dy).powi(2)).sqrt()
-}
-
 fn cov(d: f32) -> f32 {
     (0.5 - d).clamp(0.0, 1.0) // d = signed distance in pixels, negative inside
 }
 
+/// Signed distance to a rounded box centred at the origin (half size `h`, corner radius `cr`).
+fn rbox(x: f32, y: f32, hx: f32, hy: f32, cr: f32) -> f32 {
+    let (qx, qy) = (x.abs() - (hx - cr), y.abs() - (hy - cr));
+    (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - cr
+}
+
+/// The Caret logo: a near-black rounded square with a thick white insertion cursor.
 fn paint(px: i32, hover: bool, active: bool) -> Vec<u8> {
     let s = px as f32;
     let c = s / 2.0;
-    let r = s / 2.0 - s * 0.08; // leave room for the shadow
+    let r = s / 2.0 - s * 0.08; // half size of the square; leaves room for the shadow
+    let cr = r * 0.39; // corner radius (matches the logo artwork)
     let mut buf = vec![0u8; (px * px * 4) as usize];
-    let top = if hover { (0.24, 0.27, 0.36) } else { (0.18, 0.21, 0.28) };
-    let bottom = if hover { (0.12, 0.14, 0.20) } else { (0.08, 0.10, 0.14) };
+    let body = if hover { (0.09, 0.09, 0.10) } else { (0.024, 0.024, 0.024) };
     let ring = if active { (0.35, 0.65, 1.0) } else { (1.0, 1.0, 1.0) };
-    let ring_a = if active { 0.95 } else { 0.14 };
-    let stroke = (s * 0.065).max(1.6);
-    let fg = (0.90, 0.93, 0.95);
-    let accent = (0.97, 0.51, 0.40);
+    let ring_a = if active { 0.95 } else { 0.10 };
+    let fg = (1.0, 1.0, 1.0);
+    // Cursor bar, in units of r: x ±0.178, y -0.623..0.621 (from the 1024 px artwork).
+    let (bar_hx, bar_hy, bar_cy) = (r * 0.178, r * 0.622, -r * 0.001);
     let badge = BADGE.load(Ordering::SeqCst);
     let attention = ATTENTION.load(Ordering::SeqCst);
 
@@ -229,28 +230,18 @@ fn paint(px: i32, hover: bool, active: bool) -> Vec<u8> {
             let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
             let mut p = Rgba(0.0, 0.0, 0.0, 0.0);
             // soft drop shadow
-            let ds = ((fx - c).powi(2) + (fy - c - s * 0.03).powi(2)).sqrt() - r;
+            let ds = rbox(fx - c, fy - c - s * 0.03, r, r, cr);
             let sh = (1.0 - (ds / (s * 0.08)).clamp(0.0, 1.0)).powi(2) * 0.45;
             over(&mut p, (0.0, 0.0, 0.0), sh);
-            // body with vertical gradient
-            let d = ((fx - c).powi(2) + (fy - c).powi(2)).sqrt() - r;
-            let t = ((fy - (c - r)) / (2.0 * r)).clamp(0.0, 1.0);
-            let body = (
-                top.0 + (bottom.0 - top.0) * t,
-                top.1 + (bottom.1 - top.1) * t,
-                top.2 + (bottom.2 - top.2) * t,
-            );
+            // rounded square
+            let d = rbox(fx - c, fy - c, r, r, cr);
             over(&mut p, body, cov(d));
-            // ring
+            // ring (accent while the panel is open, a faint edge otherwise)
             let ring_w = if active { (s * 0.04).max(1.5) } else { 1.0 };
             over(&mut p, ring, cov((d + ring_w / 2.0).abs() - ring_w / 2.0) * ring_a);
-            // ">" chevron
-            let (u, v) = (fx / s, fy / s);
-            let dc = seg_dist(u, v, 0.34, 0.37, 0.48, 0.50).min(seg_dist(u, v, 0.48, 0.50, 0.34, 0.63)) * s;
-            over(&mut p, fg, cov(dc - stroke / 2.0));
-            // "_" cursor
-            let du = seg_dist(u, v, 0.54, 0.635, 0.67, 0.635) * s;
-            over(&mut p, accent, cov(du - stroke / 2.0));
+            // insertion cursor
+            let db = rbox(fx - c, fy - c - bar_cy, bar_hx, bar_hy, 0.0);
+            over(&mut p, fg, cov(db));
             // update badge (top-right)
             if badge {
                 let (bx, by, br) = (c + r * 0.66, c - r * 0.66, (s * 0.11).max(3.5));
@@ -493,3 +484,4 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
+
